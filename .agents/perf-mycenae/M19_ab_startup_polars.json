@@ -1,0 +1,38 @@
+{
+ "lib": "polars",
+ "pairs": 24,
+ "control_src": "~/.cache/tif1-perf/mycenae/M19/src:~/.cache/tif1-perf/mycenae/venv-M19/overlays/pandas-old:~/.cache/tif1-perf/mycenae/venv-M19/overlays/numpy-old:~/.cache/tif1-perf/mycenae/venv-M19/overlays/polars-old:~/.cache/tif1-perf/mycenae/venv-M19/overlays/orjson-old",
+ "candidate_src": "~/.cache/tif1-perf/mycenae/M19/src:~/.cache/tif1-perf/mycenae/venv-M19/overlays/pandas-new:~/.cache/tif1-perf/mycenae/venv-M19/overlays/numpy-new:~/.cache/tif1-perf/mycenae/venv-M19/overlays/polars-new:~/.cache/tif1-perf/mycenae/venv-M19/overlays/orjson-new",
+ "summary": {
+  "import_get_session": {
+   "import": {
+    "control_median": 13.0,
+    "candidate_median": 13.0,
+    "control_min": 12.8,
+    "candidate_min": 12.7,
+    "candidate_faster_pairs": "15/24"
+   },
+   "get_session": {
+    "control_median": 126.4,
+    "candidate_median": 129.2,
+    "control_min": 123.2,
+    "candidate_min": 126.6,
+    "candidate_faster_pairs": "4/24"
+   },
+   "in_process_total": {
+    "control_median": 139.4,
+    "candidate_median": 142.2,
+    "control_min": 136.2,
+    "candidate_min": 139.3,
+    "candidate_faster_pairs": "4/24"
+   },
+   "process_wall": {
+    "control_median": 199.5,
+    "candidate_median": 199.1,
+    "control_min": 190.2,
+    "candidate_min": 193.7,
+    "candidate_faster_pairs": "12/24"
+   }
+  }
+ }
+}

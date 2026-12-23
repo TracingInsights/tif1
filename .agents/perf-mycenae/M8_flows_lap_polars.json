@@ -1,0 +1,198 @@
+{
+ "lib": "polars",
+ "pairs": 8,
+ "flows": {
+  "lap_methods": {
+   "wall": [
+    560.5,
+    606.2,
+    2
+   ],
+   "load": [
+    10.9,
+    10.4,
+    4
+   ],
+   "pick_driver": [
+    0.4,
+    0.5,
+    2
+   ],
+   "pick_driver (2nd)": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_drivers": [
+    0.3,
+    0.3,
+    2
+   ],
+   "pick_drivers (2nd)": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_laps": [
+    0.5,
+    0.5,
+    2
+   ],
+   "pick_laps (2nd)": [
+    0.4,
+    0.4,
+    2
+   ],
+   "pick_team": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_team (2nd)": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_fastest": [
+    0.2,
+    0.3,
+    2
+   ],
+   "pick_fastest (2nd)": [
+    0.1,
+    0.1,
+    2
+   ],
+   "pick_quicklaps": [
+    0.5,
+    0.5,
+    4
+   ],
+   "pick_quicklaps (2nd)": [
+    0.5,
+    0.5,
+    2
+   ],
+   "pick_tyre": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_tyre (2nd)": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_track_status": [
+    0.3,
+    0.3,
+    4
+   ],
+   "pick_track_status (2nd)": [
+    0.5,
+    0.5,
+    3
+   ],
+   "pick_wo_box": [
+    0.5,
+    0.5,
+    2
+   ],
+   "pick_wo_box (2nd)": [
+    0.3,
+    0.3,
+    2
+   ],
+   "pick_box_laps": [
+    0.2,
+    0.2,
+    3
+   ],
+   "pick_box_laps (2nd)": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_not_deleted": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_not_deleted (2nd)": [
+    0.3,
+    0.3,
+    3
+   ],
+   "pick_accurate": [
+    0.2,
+    0.2,
+    2
+   ],
+   "pick_accurate (2nd)": [
+    0.2,
+    0.2,
+    2
+   ],
+   "get_weather_data": [
+    78.7,
+    0.7,
+    8
+   ],
+   "get_weather_data (2nd)": [
+    0.6,
+    0.5,
+    5
+   ],
+   "lap.get_weather_data": [
+    0.3,
+    0.2,
+    6
+   ],
+   "lap.get_weather_data (2nd)": [
+    0.2,
+    0.1,
+    5
+   ],
+   "iterlaps": [
+    46.0,
+    31.9,
+    7
+   ],
+   "iterlaps (2nd)": [
+    40.2,
+    30.9,
+    5
+   ],
+   "fastest_laps": [
+    1.7,
+    1.6,
+    6
+   ],
+   "fastest_laps (2nd)": [
+    1.4,
+    1.2,
+    5
+   ],
+   "fastest_laps_tels": [
+    71.1,
+    202.2,
+    0
+   ],
+   "fastest_laps_tels (2nd)": [
+    31.5,
+    45.5,
+    2
+   ],
+   "total": [
+    485.5,
+    528.0,
+    2
+   ],
+   "rss_mb": [
+    104.0,
+    103.5,
+    5
+   ]
+  }
+ }
+}

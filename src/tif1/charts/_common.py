@@ -676,7 +676,7 @@ def set_tight_barh_ylim(ax: Any, n_bars: int) -> None:
     ax.set_ylim(-0.5, n_bars - 0.5)
 
 
-def fit_labels_inside_xlim(ax: Any, labels: Any) -> None:
+def fit_labels_inside_xlim(ax: Any, labels: Any, *, layout: bool = True) -> None:
     """Expand the x-limit until every bar label fits inside the canvas.
 
     Bar labels are placed past the longest bar with a fixed point offset, so
@@ -692,11 +692,23 @@ def fit_labels_inside_xlim(ax: Any, labels: Any) -> None:
     Args:
         ax: The axes whose x-limit is expanded.
         labels: The label text artists to measure (e.g. from ``bar_label``).
+        layout: ``False`` skips the layout pass: the caller knows that the axes
+            and the labels are already where a draw would put them.
     """
+    from matplotlib.layout_engine import PlaceHolderLayoutEngine
+
+    fig = ax.figure.canvas.figure
+    # A label's extent is its text box moved by the data transform, so a new
+    # x-limit moves it without another draw. One layout pass resolves what a
+    # draw would (title and label positions). Only a layout engine that is
+    # still active can move the axes when the limit changes.
+    engine = fig.get_layout_engine()
+    active_layout = engine is not None and not isinstance(engine, PlaceHolderLayoutEngine)
     expanded = False
-    for _ in range(8):
-        ax.figure.canvas.draw()
-        rightmost = float(ax.get_xlim()[1])
+    for index in range(8):
+        if layout and (index == 0 or active_layout):
+            lay_out(fig)
+        rightmost = float(ax.get_xlim()[1])  # also applies a pending autoscale
         for label in labels:
             # renderer=None resolves the canvas renderer internally.
             extent = label.get_window_extent()
@@ -710,9 +722,13 @@ def fit_labels_inside_xlim(ax: Any, labels: Any) -> None:
         # Breathing room so renderer round-off can never push the widest
         # label past the canvas edge.
         ax.set_xlim(right=float(ax.get_xlim()[1]) + 0.05)
+    # Nothing was rendered: an interactive canvas still has to draw the figure.
+    fig.stale = True
 
 
-def keep_bar_labels_inside_axes(ax: Any, labels: Any, *, padding: float) -> None:
+def keep_bar_labels_inside_axes(
+    ax: Any, labels: Any, *, padding: float, layout: bool = True
+) -> None:
     """Flip inside-bar labels that overflow the axes to the outside of the bar.
 
     Styles with a negative ``label_padding`` (``light``: -330pt) draw
@@ -729,15 +745,17 @@ def keep_bar_labels_inside_axes(ax: Any, labels: Any, *, padding: float) -> None
         ax: The horizontal bar chart axes.
         labels: The annotations returned by ``ax.bar_label``.
         padding: The ``padding`` the labels were drawn with, in points.
+        layout: As in :func:`fit_labels_inside_xlim`.
     """
     if padding >= 0:
         return
-    ax.figure.canvas.draw()
-    renderer = ax.figure.canvas.get_renderer()
-    axes_left = ax.get_window_extent(renderer).x0
+    if layout:
+        lay_out(ax.figure.canvas.figure)
+    ax.get_xlim()  # applies a pending autoscale
+    axes_left = ax.get_window_extent().x0
     outside = (min(abs(padding), 20.0), 0.0)
     for label in labels:
-        if label.get_window_extent(renderer).x0 < axes_left:
+        if label.get_window_extent().x0 < axes_left:
             label.xyann = outside
             label.set_horizontalalignment("left")
 
@@ -779,10 +797,29 @@ def resolve_drivers(session: Any, drivers: list[str] | None, n: int) -> list[str
     return finishing_order(session, n)
 
 
+def lay_out(fig: Any) -> None:
+    """``fig.draw_without_rendering()`` with the canvas's own kind of renderer.
+
+    matplotlib takes the renderer of ``savefig.format``: with pdf, svg or ps
+    that sets the figure to 72 dpi and leaves it there.
+    """
+    if not hasattr(fig.canvas, "get_renderer"):  # a pdf, svg or ps canvas
+        fig.draw_without_rendering()
+        return
+    import matplotlib as mpl
+
+    save_format = mpl.rcParams["savefig.format"]
+    mpl.rcParams["savefig.format"] = "png"
+    try:
+        fig.draw_without_rendering()
+    finally:
+        mpl.rcParams["savefig.format"] = save_format
+
+
 def ensure_colormap(cmap: Any) -> Any:
     """Register seaborn's named colormaps when ``cmap`` names one of them.
 
-    seaborn is imported lazily (only the lap-time charts draw with it), so
+    seaborn is imported lazily (the charts reproduce its figures without it), so
     its colormaps (``"rocket"``, ``"mako"``, ``"flare"``, ...) are not
     registered with matplotlib until it is imported. A colormap name that
     matplotlib does not know triggers that import, keeping those names valid

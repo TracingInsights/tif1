@@ -29,7 +29,7 @@ import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from tif1.core_utils.lazy_import import import_promoted
-from tif1.core_utils.runtime import THREADS_AVAILABLE
+from tif1.core_utils.runtime import THREADS_AVAILABLE, import_supported_polars
 from tif1.ergast import structure
 from tif1.ergast.jolpica import DEFAULT_BASE_URL, JolpicaClient, build_url
 from tif1.ergast.router import ExecutedQuery, QueryPlan, execute, routes_to_stats
@@ -151,7 +151,7 @@ _FRAME_CLASSES = frozenset({"ErgastResultFrame", "ErgastResultSeries", "ErgastSi
 #: Modules whose import is worth overlapping with a query (the frame classes
 #: themselves import in ~1 ms once pandas is loaded).
 _PANDAS_BUILD_MODULES = frozenset({"pandas"})
-_POLARS_BUILD_MODULES = frozenset({"pandas", "polars", "pyarrow"})
+_POLARS_BUILD_MODULES = frozenset({"polars"})
 
 
 def _frames() -> Any:
@@ -164,20 +164,13 @@ def _frames() -> Any:
 
 
 def _import_frame_modules(result_type: str) -> None:
-    """Import what building a ``result_type`` answer needs (pandas; polars and pyarrow)."""
-    _frames()
+    """Import what building a ``result_type`` answer needs (pandas, or polars alone)."""
     if result_type != "polars":
+        _frames()
         return
-    try:
-        import_promoted("polars")
-        from tif1.core_utils.backend_conversion import _ensure_polars_bound
-
-        if _ensure_polars_bound():
-            # pl.from_pandas converts through Arrow.
-            import_promoted("pyarrow")
-    except ImportError:
-        # The build raises the same error after the query, as before.
-        pass
+    # Polars frames are built without pandas and pyarrow (Mycenae M5). A
+    # missing polars is reported by the build, after the query, as before.
+    import_supported_polars()
 
 
 def _frame_modules_pending(result_type: str) -> bool:
@@ -192,7 +185,7 @@ def _execute_overlapped(plan: QueryPlan, result_type: str) -> ExecutedQuery:
     """:func:`execute` ``plan``; in a fresh process, while the frame modules import.
 
     Corinth C3: the first pandas/polars answer of a process imports pandas
-    (~340-390 ms of CPU, and polars/pyarrow for ``result_type="polars"``),
+    (~340-390 ms of CPU; polars alone for ``result_type="polars"``),
     and a cold query waits ~250-500 ms on the network. The query then runs in
     a daemon thread (its fan-out threads and sockets wait on I/O) while this
     thread imports; its answer or exception is handed back unchanged. A warm
@@ -314,24 +307,25 @@ class ErgastMultiResponse(ErgastResponseMixin):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
-        frame_type = _frames().ErgastResultFrame
-        description = frame_type(
-            response=response_description, category=category, auto_cast=auto_cast
-        )
-        content = [
-            frame_type(response=elem, category=subcategory, auto_cast=auto_cast)
-            for elem in response_data
-        ]
         if lib == "polars":
-            import pandas as pd
+            from tif1.ergast.polars_frames import columns_to_polars
 
-            from tif1.core_utils.backend_conversion import pandas_to_polars
-
-            self._description: Any = pandas_to_polars(pd.DataFrame(description))
-            self._content: list[Any] = [pandas_to_polars(pd.DataFrame(c)) for c in content]
+            self._description: Any = columns_to_polars(
+                structure.flatten_rows(response_description or [], category, auto_cast)
+            )
+            self._content: list[Any] = [
+                columns_to_polars(structure.flatten_rows(elem or [], subcategory, auto_cast))
+                for elem in response_data
+            ]
         else:
-            self._description = description
-            self._content = content
+            frame_type = _frames().ErgastResultFrame
+            self._description = frame_type(
+                response=response_description, category=category, auto_cast=auto_cast
+            )
+            self._content = [
+                frame_type(response=elem, category=subcategory, auto_cast=auto_cast)
+                for elem in response_data
+            ]
         self.lib = lib
 
     @property
@@ -490,18 +484,14 @@ class Ergast:
                 lib=lib,
                 **common,
             )
-        frames = _frames()
         if lib == "polars":
-            import pandas as pd
+            from tif1.ergast.polars_frames import columns_to_polars
 
-            from tif1.core_utils.backend_conversion import pandas_to_polars
-
-            frame = frames.ErgastResultFrame(
-                response=query_result, category=category, auto_cast=auto_cast
+            polars_frame = columns_to_polars(
+                structure.flatten_rows(query_result or [], category, auto_cast)
             )
-            polars_frame = pandas_to_polars(pd.DataFrame(frame))
             return _polars_response_type()(polars_frame, **common)
-        return frames.ErgastSimpleResponse(
+        return _frames().ErgastSimpleResponse(
             response=query_result, category=category, auto_cast=auto_cast, **common
         )
 

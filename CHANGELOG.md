@@ -261,6 +261,65 @@ backends is unchanged (133 pandas, 131 polars), and the perf gate passes
   published `tel.v2` files (the reader stays off by default); without
   `tel_decode_file` the column decoder is used as before.
 
+### Performance — Mycenae series (2026-12-23)
+
+Combined effect, fresh process, warm cache, 2025 Bahrain race, 8 interleaved
+pairs against the Corinth tree. On polars: a script over the lap methods 495
+-> 291 ms (-41%), over the telemetry methods 395 -> 248 ms (-37%), four
+sessions with all their telemetry 441 -> 378 ms (-14%), five `tif1.ergast`
+queries 940 -> 257 ms (-73%) with 58 MB instead of 143 MB of memory. On pandas:
+a script that draws every session chart twice 13.5 -> 5.6 s (-58%), the lap
+methods 740 -> 610 ms (-18%). All won 8 of 8 pairs. Every user-visible surface
+of both backends is unchanged (133 pandas, 131 polars).
+
+- `plot_race_launch_ratings` no longer renders its canvas to measure the bar
+  labels, and it reads the drivers' first laps in one batch instead of
+  decoding each driver's whole race. Same figure.
+- `plot_top_speeds`, `plot_throttle_distance` and `plot_downforce_levels` fit
+  their value labels with one layout pass instead of drawing the canvas up to
+  8 times, and `plot_telemetry_comparison` draws each driver's action bar in
+  one call. First call: 562 -> 123, 711 -> 269, 348 -> 245 and 247 -> 207 ms.
+- `plot_laptimes_distribution` and `plot_laptime_heatmap` draw with matplotlib
+  directly and no longer import seaborn and scipy.stats. The figures are the
+  same down to the pixels. First call: 1218 -> 190 and 946 -> 176 ms.
+- `import tif1.charts` loads its chart modules on first use: 716 -> 15 ms
+  (pandas and pyplot load with the first chart). `plot_gg_diagram` computes
+  its convex hull with numpy, with Qhull's edges in Qhull's order, and imports
+  scipy only for point sets where rounding decides.
+- `Ergast(result_type="polars")` and `get_driver_standings` /
+  `get_constructor_standings` with `lib="polars"` build their frames without
+  pandas and pyarrow. A script with five warm queries takes 294 ms instead of
+  996 ms and peaks at 57 MB instead of 140 MB.
+- Ergast frames are built faster on both backends: a season of race results
+  from the cache 42 -> 27 ms, a race's lap times 6.6 -> 3.5 ms.
+- `Session.get_fastest_laps_tels()` returns a copy of the last result for a
+  repeated query (2-5 ms instead of 30-75 ms), and the first call builds its
+  frame in one pass. On a polars session the first call no longer imports
+  numpy (about 180 -> 50 ms from a warm cache).
+- A warm polars session reads the telemetry of four or more drivers from the
+  cache about 1.4x faster (a race: 117 -> 83 ms). Each worker reads its own
+  cache row and decodes it with polars' eager reader, so the read no longer
+  starts polars' async engine.
+- A cold polars script no longer imports pyarrow to store the telemetry it
+  fetched. The background writer encodes each driver's Arrow IPC row with
+  polars' own eager writer. Rows from earlier releases still read. On a local
+  throttled CDN a cold script that reads one or two drivers' telemetry ends
+  110-250 ms sooner.
+- Polars laps built from payloads (the first load of a session, and every
+  pre-2018 session) no longer run a query plan: `session.laps` 30.5 -> 22.1 ms
+  on the 2025 Bahrain race, one driver's laps 20.4 -> 11.0 ms.
+- `iterlaps()` on a polars session builds a lap's one-row `frame` only when it
+  is read: a loop over a race's 1128 laps takes 51 -> 23 ms the first time.
+- `Telemetry.resample_channels(new_date_ref=...)`: one lap takes about 2 ms
+  instead of 6-8 ms on pandas and about 3 ms instead of 14 ms on polars (53 ms
+  before for the first call of a process).
+- Polars `Telemetry.add_track_status()` and `Laps.get_weather_data()` no
+  longer import numpy. Their first call in a process takes under 1 ms instead
+  of about 75 ms.
+- Warm async calls read cached files as their synchronous twins do. On polars
+  `get_fastest_lap_tel_async()` takes 12 ms instead of 137 ms the first time
+  and `load_async()` 8 ms instead of 14 ms (pandas 32 -> 21 ms).
+
 ### Changed
 
 - **`session.load()` no longer fetches telemetry by default** (different
@@ -328,6 +387,42 @@ backends is unchanged (133 pandas, 131 polars), and the perf gate passes
   `tel_apply`) are in `native/` (crate version 0.3.0) but not released:
   they ship in `tif1-native` 0.3.0, and until it is installed the columnar
   reader stays on the lap JSON.
+- Minimum versions raised: pandas 3.1.2, polars 2.2.0, niquests 3.21.3, orjson
+  3.13.0, pydantic 2.14.4, pyarrow 26.0.1, rapidfuzz 3.14.7, nest-asyncio2
+  1.7.4 and typer 0.28.0. typer stays below 0.29, which imports pydantic in
+  every command. The browser (Pyodide) floors do not change. The upgrade is not
+  a speed-up: `get_session` on polars takes about 2% longer (126 -> 129 ms).
+- The bar charts return a figure that is laid out but not drawn. `savefig`,
+  `plt.show()` and notebooks draw it. Code that reads
+  `fig.canvas.buffer_rgba()` must call `fig.canvas.draw()` first.
+- `import tif1.charts` alone no longer imports pandas or `matplotlib.pyplot`.
+- On polars, the numpy arrays of a `get_fastest_laps_tels()` frame can be
+  read-only (`to_numpy(writable=True)` gives a writable copy). A lap of an
+  `iterlaps()` loop shows the laps as they were when the loop started, also in
+  `lap.frame`.
+
+### Fixed (Mycenae series)
+
+- Several processes can share one cache without blocking each other. A process
+  that stored data and then sat idle kept the cache's write lock until it
+  closed: the writes of other processes waited up to 30 s and were then lost.
+  Pending writes are now committed after half a second, so they also survive a
+  killed process. A write refused because the cache was locked no longer stops
+  later writes of that process. Processes that create one cache at the same
+  time all get a working cache.
+- A polars session in a notebook could fail with `partially initialized module
+  'pandas'` when it loaded while `import tif1` was still importing pandas in the
+  background.
+- `plot_laptimes_distribution` raised `ValueError: 'INTERMEDIATE' is not in list`
+  for a race with laps on another compound than soft, medium and hard. It now
+  draws every compound of the race and lists it in the legend.
+- `plot_laptimes_distribution` drew the violins at 1/20 of their width and beside
+  the dots. They are now full width and centered, and the team color is see-through
+  so that every dot is visible.
+- niquests 3.21.6 could print a false `SecurityWarning` about TLS settings when
+  a cold load opened several connections to one host at once.
+- A session with `enable_cache=False` no longer writes telemetry frames to the
+  cache.
 
 ### Added
 

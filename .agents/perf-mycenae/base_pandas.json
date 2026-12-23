@@ -1,0 +1,165 @@
+{
+ "lib": "pandas",
+ "label": "",
+ "reps": 5,
+ "summary": {
+  "laps": {
+   "import": {
+    "median": 22.3,
+    "min": 13.6
+   },
+   "get_session": {
+    "median": 409.2,
+    "min": 341.6
+   },
+   "laps": {
+    "median": 3.6,
+    "min": 3.2
+   },
+   "in_process_total": {
+    "median": 435.3,
+    "min": 366.4
+   },
+   "process_wall": {
+    "median": 528.7,
+    "min": 454.9
+   }
+  },
+  "results": {
+   "import": {
+    "median": 13.0,
+    "min": 13.0
+   },
+   "get_session": {
+    "median": 470.4,
+    "min": 333.9
+   },
+   "laps": {
+    "median": 3.5,
+    "min": 3.2
+   },
+   "results": {
+    "median": 25.4,
+    "min": 23.9
+   },
+   "in_process_total": {
+    "median": 521.6,
+    "min": 375.9
+   },
+   "process_wall": {
+    "median": 609.8,
+    "min": 443.8
+   }
+  },
+  "driver_tel": {
+   "import": {
+    "median": 13.6,
+    "min": 13.4
+   },
+   "get_session": {
+    "median": 423.4,
+    "min": 360.9
+   },
+   "laps": {
+    "median": 3.6,
+    "min": 3.3
+   },
+   "driver_tel": {
+    "median": 108.4,
+    "min": 72.0
+   },
+   "in_process_total": {
+    "median": 561.1,
+    "min": 487.3
+   },
+   "process_wall": {
+    "median": 648.0,
+    "min": 556.8
+   }
+  },
+  "all_tel": {
+   "import": {
+    "median": 23.3,
+    "min": 12.9
+   },
+   "get_session": {
+    "median": 448.1,
+    "min": 373.3
+   },
+   "laps": {
+    "median": 3.5,
+    "min": 3.4
+   },
+   "all_tel": {
+    "median": 312.9,
+    "min": 234.4
+   },
+   "in_process_total": {
+    "median": 790.1,
+    "min": 624.7
+   },
+   "process_wall": {
+    "median": 928.3,
+    "min": 736.6
+   }
+  },
+  "notebook": {
+   "import": {
+    "median": 13.1,
+    "min": 13.0
+   },
+   "get_session": {
+    "median": 437.5,
+    "min": 327.5
+   },
+   "load": {
+    "median": 24.5,
+    "min": 16.9
+   },
+   "picks_x8": {
+    "median": 10.4,
+    "min": 10.2
+   },
+   "iterlaps_tel_loop": {
+    "median": 292.2,
+    "min": 204.6
+   },
+   "iloc_200": {
+    "median": 20.7,
+    "min": 16.9
+   },
+   "driver_merged_x4": {
+    "median": 43.0,
+    "min": 36.1
+   },
+   "telemetry_analysis_4": {
+    "median": 22.8,
+    "min": 19.8
+   },
+   "fastest_lap_tel": {
+    "median": 4.2,
+    "min": 3.8
+   },
+   "driver_fastest_lap_x4": {
+    "median": 14.3,
+    "min": 13.4
+   },
+   "results": {
+    "median": 0.0,
+    "min": 0.0
+   },
+   "weather": {
+    "median": 0.0,
+    "min": 0.0
+   },
+   "in_process_total": {
+    "median": 881.9,
+    "min": 839.2
+   },
+   "process_wall": {
+    "median": 982.4,
+    "min": 929.2
+   }
+  }
+ }
+}

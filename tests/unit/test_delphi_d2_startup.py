@@ -30,12 +30,27 @@ import json
 import sys
 
 before = set(sys.modules)
+importers = {}
+
+
+class ImportTrace:  # who imports a module first: a failure names the importer
+    def find_spec(self, name, path=None, target=None):
+        frame, chain = sys._getframe(1), []
+        while frame is not None and len(chain) < 3:
+            if "importlib" not in frame.f_code.co_filename:
+                chain.append(f"{frame.f_code.co_filename}:{frame.f_lineno}")
+            frame = frame.f_back
+        importers.setdefault(name, chain)
+
+
+sys.meta_path.insert(0, ImportTrace())
 import tif1
 
 session = tif1.get_session(2025, "Bahrain Grand Prix", "Race")
 added = sorted(set(sys.modules) - before)
 report = {
     "added": added,
+    "importers": importers,
     "pandas": "pandas" in sys.modules,
     "models": "tif1.models" in sys.modules,
     "event": session.event_name,
@@ -101,7 +116,7 @@ def test_warm_pandas_get_session_imports_only_what_it_uses(tmp_path):
     assert report["models"] is True
     added = set(report["added"])
     unwanted = sorted(name for name in _NOT_ON_THE_WARM_STARTUP_PATH if name in added)
-    assert unwanted == [], unwanted
+    assert unwanted == [], {name: report["importers"].get(name) for name in unwanted}
 
 
 # -- the block-assembly probe runs on first use ------------------------------

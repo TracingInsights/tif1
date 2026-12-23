@@ -269,12 +269,12 @@ def _encode_tree_files(cache_dir: str, level: int, out_path: str) -> None:
 def _tree_files(python: str, src: str, cache_dir: str, level: int) -> dict[str, bytes]:
     import pickle
 
-    out = tempfile.mktemp(prefix="tif1-n7-files-", suffix=".pkl")
-    env = dict(os.environ, PYTHONPATH=str(Path(src).resolve()))
-    cmd = [python, str(Path(__file__).resolve()), "--encode-out", out, "--cache", cache_dir]
-    subprocess.run([*cmd, "--level", str(level)], env=env, check=True)
-    files = pickle.loads(Path(out).read_bytes())
-    Path(out).unlink()
+    with tempfile.TemporaryDirectory(prefix="tif1-n7-files-") as folder:
+        out = str(Path(folder) / "files.pkl")
+        env = dict(os.environ, PYTHONPATH=str(Path(src).resolve()))
+        cmd = [python, str(Path(__file__).resolve()), "--encode-out", out, "--cache", cache_dir]
+        subprocess.run([*cmd, "--level", str(level)], env=env, check=True)
+        files = pickle.loads(Path(out).read_bytes())
     return files
 
 

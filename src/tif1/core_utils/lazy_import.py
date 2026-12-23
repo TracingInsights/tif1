@@ -144,15 +144,19 @@ def lazy_pattern(pattern: str, namespace: dict[str, Any], alias: str, flags: int
 
 
 def is_pandas_frame(obj: Any) -> bool:
-    """``isinstance(obj, pandas.DataFrame)`` without importing pandas."""
-    pd = sys.modules.get("pandas")
-    return pd is not None and isinstance(obj, pd.DataFrame)
+    """``isinstance(obj, pandas.DataFrame)`` without importing pandas.
+
+    ``sys.modules`` holds pandas from the start of its import, but the class is
+    bound near the end: a notebook's preload thread may be in between.
+    """
+    frame_class = getattr(sys.modules.get("pandas"), "DataFrame", None)
+    return frame_class is not None and isinstance(obj, frame_class)
 
 
 def is_pandas_series(obj: Any) -> bool:
     """``isinstance(obj, pandas.Series)`` without importing pandas."""
-    pd = sys.modules.get("pandas")
-    return pd is not None and isinstance(obj, pd.Series)
+    series_class = getattr(sys.modules.get("pandas"), "Series", None)
+    return series_class is not None and isinstance(obj, series_class)
 
 
 __all__ = [

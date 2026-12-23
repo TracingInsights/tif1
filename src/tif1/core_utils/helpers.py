@@ -1340,10 +1340,11 @@ def _telemetry_channel_types() -> tuple[type, ...]:
     """
     global _TELEMETRY_CHANNEL_TYPES
     if _TELEMETRY_CHANNEL_TYPES is None:
-        numpy = sys.modules.get("numpy")
-        if numpy is None:
+        # ``None`` too while a preload thread is still importing numpy.
+        ndarray = getattr(sys.modules.get("numpy"), "ndarray", None)
+        if ndarray is None:
             return (list, DictionaryChannel)
-        _TELEMETRY_CHANNEL_TYPES = (list, numpy.ndarray, DictionaryChannel)
+        _TELEMETRY_CHANNEL_TYPES = (list, ndarray, DictionaryChannel)
     return _TELEMETRY_CHANNEL_TYPES
 
 
@@ -1676,10 +1677,16 @@ def _create_lap_df(lap_data: dict, driver: str, team: str, lib: str) -> DataFram
     if lib == "polars":
         _ensure_polars_available()
         lap_df = pl.DataFrame(_normalize_lap_payload_polars(lap_data), strict=False)
-        lap_df = lap_df.with_columns(
-            [pl.lit(driver).alias(COL_DRIVER), pl.lit(team).alias(COL_TEAM)]
+        labels = {COL_DRIVER: driver, COL_TEAM: team}
+        if not lap_df.width:  # the literals set the height
+            return lap_df.with_columns([pl.lit(v).alias(k) for k, v in labels.items()])
+        # The payload holds neither column any more (_normalize_lap_payload).
+        return lap_df.hstack(
+            [
+                pl.Series(k, [v] * lap_df.height, dtype=pl.String if isinstance(v, str) else None)
+                for k, v in labels.items()
+            ]
         )
-        return lap_df
 
     # Normalize data to handle mismatched column heights
     # This is required in Python 3.12+ where both Pandas and Polars are stricter
@@ -1830,18 +1837,85 @@ def _polars_contract_expr(name: str, expr: Any, dtype: Any, null_count: int) -> 
     return expr
 
 
+#: ``_polars_contract_series``: only the expression path types this column.
+_PLAN_ONLY: Any = object()
+#: ``x + 1.5 * 2**52 - 1.5 * 2**52`` rounds a float64 below ``2**51`` half to even.
+_ROUND_LIMIT = 2.0**51
+_ROUND_SHIFT = 1.5 * 2.0**52
+
+
+def _polars_seconds_to_duration(seconds: Any) -> Any:
+    """``(seconds * 1e9).round()`` as ``Duration("ns")`` without ``Series.round``'s query plan.
+
+    ``_PLAN_ONLY`` for a value that is not finite or beyond ``2**51`` ns (26
+    days): the expression path converts it or raises.
+    """
+    nanoseconds = seconds * 1_000_000_000
+    if nanoseconds.null_count() < nanoseconds.len():
+        low, high = nanoseconds.min(), nanoseconds.max()  # NaN only when no number is left
+        if not (low > -_ROUND_LIMIT and high < _ROUND_LIMIT):
+            return _PLAN_ONLY
+    whole = ((nanoseconds + _ROUND_SHIFT) - _ROUND_SHIFT).cast(pl.Int64, strict=False)
+    if whole.null_count() != nanoseconds.null_count():  # a NaN
+        return _PLAN_ONLY
+    return whole.cast(pl.Duration("ns"))
+
+
+def _polars_contract_series(name: str, series: Any) -> Any:
+    """:func:`_polars_contract_expr` on the column itself, with eager kernels only.
+
+    The first query plan of a process costs 10-20 ms, a cast or an arithmetic
+    kernel of a ``Series`` microseconds. Returns ``_PLAN_ONLY`` for a column
+    these kernels do not reproduce.
+    """
+    dtype = series.dtype
+    if dtype == pl.Null and name in _POLARS_LAPS_NULL_DTYPES:
+        return series.cast(getattr(pl, _POLARS_LAPS_NULL_DTYPES[name]))
+    if name in _LAPS_BOOL_COLS or name == "Deleted":
+        if dtype != pl.Boolean:
+            if dtype != pl.Null and not dtype.is_numeric():
+                return _PLAN_ONLY
+            series = series.cast(pl.Boolean, strict=False)
+        if name != "Deleted" and series.null_count():
+            return pl.Series(name, [flag is True for flag in series.to_list()], dtype=pl.Boolean)
+        return series
+    if name in _POLARS_LAPS_DURATION_COLS:
+        if dtype == pl.Duration:
+            return series
+        if dtype not in (pl.Null, pl.String) and not dtype.is_numeric():
+            return _PLAN_ONLY
+        return _polars_seconds_to_duration(series.cast(pl.Float64, strict=False))
+    if name == "LapStartDate" and dtype != pl.Datetime:
+        if series.null_count() == series.len():
+            return pl.Series(name, [None] * series.len(), dtype=pl.Datetime("ns"))
+        # The data's spelling only: on the others (offsets, no valid date) the
+        # eager inference answers differently from the expression's.
+        if dtype != pl.String or not all(
+            stamp is None or (len(stamp) == 29 and stamp[10] == "T" and stamp[20:].isdigit())
+            for stamp in series.to_list()
+        ):
+            return _PLAN_ONLY
+        try:  # without a format this is one Rust call, not an expression
+            return series.str.to_datetime(strict=False, time_unit="ns")
+        except pl.exceptions.ComputeError:  # no valid date to infer the format from
+            return _PLAN_ONLY
+    return series
+
+
 def _process_polars_laps(lap_df, source_lists: dict[str, Any] | None = None):
-    """The polars branch of :func:`_process_lap_df` as one ``select``.
+    """The polars branch of :func:`_process_lap_df`, column by column on eager kernels.
 
     Olympia H8: rename, the null-like masking, ``LapTimeSeconds``, the dtype
     contract, the optional categoricals and the FastF1 column order ran as
     five query plans (~0.5 ms each on a race). Every step is column-wise, so
-    each output column is the composition of its steps on the input column,
-    computed in one plan; only the masking probe (which columns hold an exact
-    null-like token) still reads the data first, exactly as
-    :func:`_replace_null_like_strings_pl` does. ``source_lists`` (the lists
-    the frame was built from, by input column) lets that probe read a
-    string column's list instead of running a query plan.
+    each output column is the composition of its steps on the input column.
+    Mycenae M7: that composition runs on the column's ``Series``
+    (:func:`_polars_contract_series`), because the first query plan of a
+    process costs 10-20 ms. The columns outside its clean cases share one
+    ``select`` as before. The masking probe (which columns hold an exact
+    null-like token, as in :func:`_replace_null_like_strings_pl`) reads
+    ``source_lists`` (the lists the frame was built from, by input column)
+    where it can, else the column's values.
     """
     _ensure_polars_available()
     frame = cast(Any, lap_df)
@@ -1856,25 +1930,18 @@ def _process_polars_laps(lap_df, source_lists: dict[str, Any] | None = None):
 
     string_cols = [c for c in source.values() if schema[c] == pl.String]
     dirty: set[str] = set()
-    probed: list[str] = []
     for column in string_cols:
         values = None if source_lists is None else source_lists.get(column)
         if (
-            values is not None
-            and len(values) == frame.height
-            and set(map(type, values)) <= _STR_OR_NONE_KINDS
+            values is None
+            or len(values) != frame.height
+            or not set(map(type, values)) <= _STR_OR_NONE_KINDS
         ):
-            # The probe on the list the column was built from (str/None only:
-            # the column holds exactly these strings), with no query plan.
-            if not _NULL_LIKE_TOKEN_PROBE.isdisjoint(values):
-                dirty.add(column)
-        else:
-            probed.append(column)
-    if probed:
-        hits = frame.select(
-            [pl.col(c).is_in(_NULL_LIKE_TOKEN_PROBE).any().alias(c) for c in probed]
-        ).row(0)
-        dirty.update(c for c, hit in zip(probed, hits) if hit)
+            values = frame[column].to_list()
+        # Else the list the column was built from (str/None only: the column
+        # holds exactly these strings).
+        if not _NULL_LIKE_TOKEN_PROBE.isdisjoint(values):
+            dirty.add(column)
 
     def masked(name: str) -> Any:
         column = source[name]
@@ -1887,24 +1954,45 @@ def _process_polars_laps(lap_df, source_lists: dict[str, Any] | None = None):
             )
         return expr
 
-    exprs: dict[str, Any] = {name: masked(name) for name in source}
-    dtypes = {name: schema[column] for name, column in source.items()}
-    if COL_LAP_TIME in exprs:
-        exprs[COL_LAP_TIME_SECONDS] = exprs[COL_LAP_TIME].cast(pl.Float64, strict=False)
-        dtypes[COL_LAP_TIME_SECONDS] = pl.Float64
     categorical = bool(config.get("polars_lap_categorical", False))
-    for name, column_expr in list(exprs.items()):
-        null_count = (
-            frame[source[name]].null_count()
-            if name in _LAPS_BOOL_COLS and dtypes[name] == pl.Boolean
-            else 0
-        )
-        expr = _polars_contract_expr(name, column_expr, dtypes[name], null_count)
+    names = list(source)
+    if COL_LAP_TIME in source and COL_LAP_TIME_SECONDS not in source:
+        names.append(COL_LAP_TIME_SECONDS)
+    done: dict[str, Any] = {}
+    planned: list[Any] = []
+    for name in names:
+        seconds = name == COL_LAP_TIME_SECONDS and COL_LAP_TIME in source
+        column = source[COL_LAP_TIME if seconds else name]
+        dtype = schema[column]
+        series = _PLAN_ONLY
+        if column not in dirty and (
+            not seconds or dtype in (pl.Null, pl.String) or dtype.is_numeric()
+        ):
+            series = frame[column]
+            series = (
+                series.cast(pl.Float64, strict=False)
+                if seconds
+                else _polars_contract_series(name, series)
+            )
+        if series is not _PLAN_ONLY:
+            if categorical and name in CATEGORICAL_COLS:
+                series = series.cast(pl.Categorical)
+            done[name] = series.alias(name)
+            continue
+        expr = masked(COL_LAP_TIME if seconds else name)
+        if seconds:
+            expr = expr.cast(pl.Float64, strict=False)
+        else:
+            nulls = frame[column].null_count() if name in _LAPS_BOOL_COLS else 0
+            expr = _polars_contract_expr(name, expr, dtype, nulls)
         if categorical and name in CATEGORICAL_COLS:
             expr = expr.cast(pl.Categorical)
-        exprs[name] = expr.alias(name)
-    order = list(exprs) if frame.height == 0 else _fastf1_laps_column_order(list(exprs))
-    return frame.select([exprs[name] for name in order])
+        planned.append(expr.alias(name))
+    if planned:
+        rest = frame.select(planned)
+        done.update((name, rest[name]) for name in rest.columns)
+    order = names if frame.height == 0 else _fastf1_laps_column_order(names)
+    return pl.DataFrame([done[name] for name in order])
 
 
 def _process_lap_df(lap_df, lib: str) -> DataFrame:

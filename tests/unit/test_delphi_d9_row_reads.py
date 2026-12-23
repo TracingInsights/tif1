@@ -80,6 +80,7 @@ def parallel_pool(monkeypatch):
     if cache_mod._pa_lz4_codec() is None:
         pytest.skip("pyarrow without lz4")
     monkeypatch.setattr(cache_mod, "_decompress_workers", lambda: 2)
+    monkeypatch.setattr(cache_mod, "_COMMIT_DELAY_S", 60.0)  # rows stay uncommitted
 
 
 def test_rows_are_read_by_the_workers_on_reader_connections(tmp_path, parallel_pool):

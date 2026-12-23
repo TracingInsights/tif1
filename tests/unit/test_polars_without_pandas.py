@@ -8,9 +8,7 @@ touches is read, then the child reports whether ``pandas`` (or the pandas
 model module) or ``pyarrow`` was imported (Delphi D3: one lap's telemetry is
 a native-decoder payload, whose ``DriverAhead`` codes used to go through a
 pyarrow ``take``; ``t0_date``/``session_start_time`` used to be pandas
-scalars). The child disarms the frame-tier writer a load schedules in its
-daemon thread: it writes the polars rows with pyarrow's IPC writer (4-5x
-faster than polars' own) and is not a read path.
+scalars).
 
 The ``numpy`` mode of the child (Delphi D10: numpy is ~55 ms on top of
 polars) reads the laps, results, drivers and state surfaces with a
@@ -221,7 +219,6 @@ async def fetch_multiple(requests, **_kwargs):
 
 
 core.fetch_multiple_async = fetch_multiple
-core.register_frame_writer = lambda _write: None  # the tier writer is pyarrow's, off the read paths
 session = core.Session(2025, "Chinese Grand Prix", "Race", enable_cache=False, lib="polars")
 session._payload_loader.transport = transport
 

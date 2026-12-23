@@ -1,0 +1,85 @@
+{
+ "lib": "polars",
+ "runs": 8,
+ "online": true,
+ "cells": {
+  "fastest_tel/async/control": {
+   "wall": 351.3,
+   "get_session": 119.1,
+   "first": 109.5,
+   "second": 0.0,
+   "new_session": 6.3,
+   "tif1_total": 242.6,
+   "total": 281.2,
+   "net": 0.0
+  },
+  "fastest_tel/async/candidate": {
+   "wall": 241.2,
+   "get_session": 119.6,
+   "first": 11.4,
+   "second": 0.0,
+   "new_session": 2.9,
+   "tif1_total": 138.3,
+   "total": 176.5,
+   "net": 0.0,
+   "won": {
+    "wall": 8,
+    "first": 8,
+    "second": 7,
+    "new_session": 8
+   }
+  },
+  "fastest_tels/async/control": {
+   "wall": 503.6,
+   "get_session": 123.1,
+   "first": 179.7,
+   "second": 34.1,
+   "new_session": 42.8,
+   "tif1_total": 385.9,
+   "total": 424.9,
+   "net": 0.0
+  },
+  "fastest_tels/async/candidate": {
+   "wall": 486.7,
+   "get_session": 123.3,
+   "first": 174.6,
+   "second": 34.9,
+   "new_session": 39.0,
+   "tif1_total": 381.2,
+   "total": 419.2,
+   "net": 0.0,
+   "won": {
+    "wall": 8,
+    "first": 5,
+    "second": 4,
+    "new_session": 6
+   }
+  },
+  "all_tel/async/control": {
+   "wall": 494.8,
+   "get_session": 120.0,
+   "first": 125.3,
+   "second": 0.6,
+   "new_session": 104.1,
+   "tif1_total": 358.3,
+   "total": 395.2,
+   "net": 0.0
+  },
+  "all_tel/async/candidate": {
+   "wall": 493.5,
+   "get_session": 121.5,
+   "first": 125.0,
+   "second": 0.6,
+   "new_session": 104.4,
+   "tif1_total": 357.2,
+   "total": 395.8,
+   "net": 0.0,
+   "won": {
+    "wall": 4,
+    "first": 5,
+    "second": 5,
+    "new_session": 4
+   }
+  }
+ }
+}

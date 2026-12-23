@@ -453,7 +453,10 @@ def _is_missing(value: Any) -> bool:
         return True
     # pandas' NaT/NA can only exist once pandas is imported (never looked up before).
     pandas = sys.modules.get("pandas")
-    if pandas is not None and (value is pandas.NaT or value is pandas.NA):
+    # (a half-imported pandas has neither name yet; None is handled above)
+    if pandas is not None and (
+        value is getattr(pandas, "NaT", None) or value is getattr(pandas, "NA", None)
+    ):
         return True
     return value != value  # noqa: PLR0124
 

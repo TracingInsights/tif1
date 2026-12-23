@@ -1,0 +1,33 @@
+{
+ "session": "R",
+ "pairs": 8,
+ "charts": {
+  "plot_top_speeds": {
+   "first call": [
+    561.5,
+    122.8,
+    8
+   ],
+   "first savefig": [
+    152.5,
+    154.6,
+    1
+   ],
+   "call + savefig": [
+    714.3,
+    276.9,
+    8
+   ],
+   "second call": [
+    528.1,
+    91.7,
+    8
+   ],
+   "process wall": [
+    2144.5,
+    1198.6,
+    8
+   ]
+  }
+ }
+}

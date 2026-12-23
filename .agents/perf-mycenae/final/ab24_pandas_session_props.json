@@ -1,0 +1,178 @@
+{
+ "lib": "pandas",
+ "pairs": 24,
+ "flows": {
+  "session_props": {
+   "wall": [
+    488.8,
+    494.0,
+    9
+   ],
+   "load": [
+    29.4,
+    28.6,
+    10
+   ],
+   "drivers": [
+    4.1,
+    4.4,
+    1
+   ],
+   "drivers (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "drivers_df": [
+    0.7,
+    0.7,
+    8
+   ],
+   "drivers_df (2nd)": [
+    0.4,
+    0.5,
+    3
+   ],
+   "results": [
+    2.6,
+    2.5,
+    20
+   ],
+   "results (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "race_control_messages": [
+    0.0,
+    0.0,
+    0
+   ],
+   "race_control_messages (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "weather_data": [
+    0.0,
+    0.0,
+    0
+   ],
+   "weather_data (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "track_status": [
+    0.6,
+    0.6,
+    6
+   ],
+   "track_status (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "session_status": [
+    0.4,
+    0.4,
+    2
+   ],
+   "session_status (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "session_info": [
+    0.0,
+    0.0,
+    3
+   ],
+   "session_info (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "t0_date": [
+    0.3,
+    0.3,
+    0
+   ],
+   "t0_date (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "total_laps": [
+    0.0,
+    0.0,
+    0
+   ],
+   "total_laps (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "session_start_time": [
+    0.0,
+    0.0,
+    0
+   ],
+   "session_start_time (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "event": [
+    2.1,
+    2.1,
+    6
+   ],
+   "event (2nd)": [
+    0.3,
+    0.3,
+    1
+   ],
+   "pit_stops": [
+    2.1,
+    2.1,
+    9
+   ],
+   "pit_stops (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "driver_standings": [
+    2.1,
+    2.2,
+    9
+   ],
+   "driver_standings (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "constructor_standings": [
+    1.5,
+    1.7,
+    1
+   ],
+   "constructor_standings (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "total": [
+    425.5,
+    431.5,
+    10
+   ],
+   "rss_mb": [
+    113.0,
+    113.0,
+    9
+   ]
+  }
+ }
+}

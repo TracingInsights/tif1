@@ -1,0 +1,33 @@
+{
+ "session": "R",
+ "pairs": 8,
+ "charts": {
+  "plot_telemetry_comparison": {
+   "first call": [
+    247.2,
+    206.8,
+    8
+   ],
+   "first savefig": [
+    318.9,
+    317.4,
+    6
+   ],
+   "call + savefig": [
+    564.7,
+    525.0,
+    8
+   ],
+   "second call": [
+    207.2,
+    168.1,
+    8
+   ],
+   "process wall": [
+    1639.1,
+    1517.4,
+    8
+   ]
+  }
+ }
+}

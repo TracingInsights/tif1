@@ -1,0 +1,73 @@
+{
+ "lib": "polars",
+ "pairs": 8,
+ "flows": {
+  "driver_api": {
+   "wall": [
+    248.7,
+    239.2,
+    6
+   ],
+   "get_driver": [
+    14.3,
+    14.1,
+    2
+   ],
+   "get_driver (2nd)": [
+    0.5,
+    0.5,
+    2
+   ],
+   "driver.laps": [
+    10.3,
+    2.2,
+    8
+   ],
+   "driver.laps (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "driver.get_lap": [
+    0.3,
+    0.2,
+    7
+   ],
+   "driver.get_lap (2nd)": [
+    0.2,
+    0.1,
+    4
+   ],
+   "driver.fastest": [
+    0.3,
+    0.2,
+    5
+   ],
+   "driver.fastest (2nd)": [
+    0.2,
+    0.1,
+    5
+   ],
+   "driver.fastest_tel": [
+    5.0,
+    3.1,
+    7
+   ],
+   "driver.fastest_tel (2nd)": [
+    0.2,
+    0.2,
+    4
+   ],
+   "total": [
+    181.5,
+    176.5,
+    7
+   ],
+   "rss_mb": [
+    73.0,
+    62.0,
+    8
+   ]
+  }
+ }
+}

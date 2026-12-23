@@ -63,7 +63,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="pandas-direct-blocks",
         package="pandas",
-        verified="3.1.0",
+        verified="3.1.2",
         where="core_utils/pandas_blocks.py (Thebes TH2, Pergamon P1), frame_codec.encode_frame",
         surface=(
             "pandas.core.internals.BlockManager, blocks.new_block and the block classes, "
@@ -80,7 +80,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="pandas-lap-frames",
         package="pandas",
-        verified="3.1.0",
+        verified="3.1.2",
         where="core_utils/frame_codec.py _LapBuilder (Pergamon Q18)",
         surface=(
             "ArrowStringArray._pa_array/_dtype/_readonly built by object.__new__, "
@@ -92,7 +92,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="pandas-arrow-strings",
         package="pandas",
-        verified="3.1.0",
+        verified="3.1.2",
         where="core_utils/frame_codec.py _str_dictionary and the span concatenation",
         surface=(
             "ArrowStringArray._pa_array, ArrowExtensionArray._from_pyarrow_array, "
@@ -104,7 +104,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="pandas-lap-rows",
         package="pandas",
-        verified="3.1.0",
+        verified="3.1.2",
         where=(
             "models._interleaved_row/_lap_from_row/_object_row_placement/Laps._ixs "
             "(Pergamon Q7, Elis E7, Naxos N6)"
@@ -125,7 +125,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="pandas-constructor-hooks",
         package="pandas",
-        verified="3.1.0",
+        verified="3.1.2",
         where="models.Laps/Telemetry/SessionResults._constructor(_sliced)_from_mgr (Q4)",
         surface="DataFrame._constructor_from_mgr / _constructor_sliced_from_mgr hooks",
         fallback="Laps(df)/Telemetry(df)/Lap(ser): a shallow manager copy per selection",
@@ -134,8 +134,8 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="polars-ipc-stream-reader",
         package="polars",
-        verified="2.1.0",
-        where="cache._read_polars_ipc_row (Elis E6)",
+        verified="2.2.0",
+        where="cache._read_polars_ipc_row (Elis E6), cache._polars_ipc_stream_frame (Mycenae M11)",
         surface="polars._plr.PyDataFrame.read_ipc_stream (positional signature)",
         fallback="pl.read_ipc (a query plan per row, ~2x slower, the first ~7 ms)",
         test="test_polars_ipc_stream_reader",
@@ -143,7 +143,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="polars-pydf-wrap",
         package="polars",
-        verified="2.1.0",
+        verified="2.2.0",
         where="models_polars (cloned _df gathers), cache, ergast.interface ErgastPolarsResponse",
         surface="DataFrame._df, DataFrame._from_pydf (and polars calling cls._from_pydf)",
         fallback="none (AttributeError): the polars hot paths depend on it",
@@ -152,7 +152,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="niquests-ocsp-pickling",
         package="niquests",
-        verified="3.21.2",
+        verified="3.21.6",
         where="ocsp_cache.seed/persist (Elis E3)",
         surface=(
             "niquests.extensions.revocation._ocsp (InMemoryRevocationStatus pickling state, "
@@ -164,7 +164,7 @@ SEAMS: tuple[Seam, ...] = (
     Seam(
         name="qh3-hazmat-preload",
         package="qh3",
-        verified="2.1.0",
+        verified="2.1.2",
         where="ocsp_cache.preload_hazmat (Elis E3)",
         surface="the qh3/_hazmat extension module loaded without the qh3 package __init__",
         fallback="niquests imports the whole QUIC stack for the OCSP check (~30 ms)",

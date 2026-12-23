@@ -1414,7 +1414,7 @@ def test_polars_tier_reader_choice_follows_pyarrow_residency(monkeypatch):
 
 
 def test_polars_tier_read_never_imports_pyarrow(tmp_path, monkeypatch):
-    """Rows written by pyarrow are read by polars with pyarrow unimportable."""
+    """The rows are written and read by polars with pyarrow unimportable."""
     pl = pytest.importorskip("polars")
     cache = Cache(cache_dir=tmp_path)
     try:
@@ -1424,9 +1424,9 @@ def test_polars_tier_read_never_imports_pyarrow(tmp_path, monkeypatch):
                 ahead = (["4", None] * (3 + lap))[: 3 + lap]
                 payload = _payload(3 + lap, ahead)
                 frames.append((driver, lap, _create_telemetry_df(payload, driver, lap, "polars")))
-        assert cache.set_telemetry_frames_batch(2026, GP, "Race", frames, lib="polars") == 10
         monkeypatch.setitem(sys.modules, "pyarrow", None)  # ``import pyarrow`` raises
         monkeypatch.setitem(sys.modules, "pyarrow.ipc", None)
+        assert cache.set_telemetry_frames_batch(2026, GP, "Race", frames, lib="polars") == 10
         refs = [(d, lap) for d, lap, _ in frames]
         for wanted in (refs, refs[:1]):  # pooled, then serial path
             hits = cache.get_telemetry_frames_batch(2026, GP, "Race", wanted, lib="polars")

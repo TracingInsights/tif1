@@ -1,9 +1,8 @@
 """Lap-time based charts.
 
-Contains the lap time charts (the distribution and heatmap draw with seaborn,
-the driver lap-time scatter reproduces seaborn's scatter without importing
-it) plus the qualifying grid, lap delta, position changes and track
-temperature charts.
+Contains the lap time charts (the scatter, distribution and heatmap reproduce
+seaborn's figures without importing it) plus the qualifying grid, lap delta,
+position changes and track temperature charts.
 """
 
 from __future__ import annotations
@@ -45,6 +44,21 @@ _POSITION_FIGSIZE = (8.0, 4.9)
 _TEMPERATURE_FIGSIZE = (12, 6)
 
 _COMPOUND_ORDER = ["SOFT", "MEDIUM", "HARD"]
+# Every compound the data names, softest first; the 2018 names around today's.
+_ALL_COMPOUNDS = [
+    "HYPERSOFT",
+    "ULTRASOFT",
+    "SUPERSOFT",
+    *_COMPOUND_ORDER,
+    "SUPERHARD",
+    "INTERMEDIATE",
+    "WET",
+    "UNKNOWN",
+    "TEST-UNKNOWN",
+]
+_UNKNOWN_COMPOUND_COLOR = "#808080"
+# The violins are see-through, so the dots of every compound stand out on them.
+_VIOLIN_ALPHA = 0.35
 
 
 def _team_color_for_driver(sess, driver: str) -> str:
@@ -205,6 +219,375 @@ def _despine_all_sides() -> None:
             ax.spines[side].set_visible(False)
 
 
+# ---------------------------------------------------------------------------
+# seaborn-free heatmap (plot_laptime_heatmap) and violin + swarm
+# (plot_laptimes_distribution)
+# ---------------------------------------------------------------------------
+# As above: the matplotlib calls seaborn 0.13 makes for the one call each chart
+# needs, in the same order (tests/unit/test_mycenae_m3.py compares the figures).
+# Inputs outside the plain case return to seaborn, so its answer stays the answer.
+
+
+def _labels_overlap(labels: list[Any]) -> bool:
+    """seaborn 0.13 ``axis_ticklabels_overlap``."""
+    if not labels:
+        return False
+    try:
+        boxes = [label.get_window_extent() for label in labels]
+    except RuntimeError:  # the macOS backend has no renderer before the first show
+        return False
+    return max(box.count_overlaps(boxes) for box in boxes) > 1
+
+
+def _every_nth(labels: Any, every: int) -> tuple[Any, Any]:
+    """Tick positions and labels of every ``every``-th heatmap cell (none for 0)."""
+    if every == 0:
+        return [], []
+    return np.arange(0, len(labels), every) + 0.5, labels[0 : len(labels) : every]
+
+
+def _draw_heatmap(
+    ax: Axes,
+    data: pd.DataFrame,
+    *,
+    cmap: Any,
+    vmin: float,
+    vmax: float,
+    linecolor: Any,
+    xticklabels: Any,
+) -> None:
+    """``sns.heatmap(data, ..., linewidths=0.5, ax=ax)`` with a lap time colorbar."""
+    cbar_kws: dict[str, Any] = {"label": "Lap Time (seconds)", "aspect": 40}
+    if data.empty or cmap is None or isinstance(cmap, list) or isinstance(xticklabels, str):
+        import seaborn as sns
+
+        sns.heatmap(
+            data,
+            cmap=cmap,
+            vmin=vmin,
+            vmax=vmax,
+            cbar_kws=cbar_kws,
+            linewidths=0.5,
+            linecolor=linecolor,
+            xticklabels=xticklabels,
+            ax=ax,
+        )
+        return
+
+    if isinstance(xticklabels, int):
+        xticks, xlabels = _every_nth(data.columns.values, int(xticklabels))
+    else:
+        xticks, xlabels = _every_nth(xticklabels, 1)
+    if isinstance(cmap, str):
+        from matplotlib import colormaps
+
+        cmap = colormaps[_common.ensure_colormap(cmap)]
+
+    fig = ax.figure
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    mesh = ax.pcolormesh(
+        np.ma.masked_where(data.isna().to_numpy(), data.to_numpy()),
+        cmap=cmap,
+        vmin=vmin,
+        vmax=vmax,
+        linewidths=0.5,
+        edgecolor=linecolor,
+    )
+    ax.set(xlim=(0, data.shape[1]), ylim=(0, data.shape[0]))
+    ax.invert_yaxis()
+    fig.colorbar(mesh, None, ax, **cbar_kws).outline.set_linewidth(0)
+
+    # yticklabels="auto": as many labels as fit at the tick font size
+    height = ax.get_window_extent().transformed(fig.dpi_scale_trans.inverted()).height
+    (tick,) = ax.yaxis.set_ticks([0])
+    fits = int(height // (float(tick.label1.get_fontsize()) / 72))
+    yticks, ylabels = _every_nth(data.index.values, len(data) // fits + 1 if fits > 0 else 0)
+
+    ax.set(xticks=xticks, yticks=yticks)
+    xtexts = ax.set_xticklabels(xlabels)
+    ytexts = ax.set_yticklabels(ylabels, rotation="vertical", va="center")
+    # The overlap test needs the label positions of a draw, not its pixels.
+    _common.lay_out(fig)
+    if _labels_overlap(xtexts):
+        plt.setp(xtexts, rotation="vertical")
+    if _labels_overlap(ytexts):
+        plt.setp(ytexts, rotation="horizontal")
+
+
+def _violin_outline(times: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Support and density of one violin (Scott's rule, cut 2, 100 points).
+
+    The operations and their order are those of ``scipy.stats.gaussian_kde``
+    (weights ``1/n``, one exponential per lap and grid point from the C library,
+    summed lap by lap), which seaborn evaluates.
+
+    Returns:
+        ``None`` for a singular sample (one lap, or no variance).
+    """
+    import math
+
+    if len(times) < 2:
+        return None
+    weights = np.ones(len(times))
+    weights /= weights.sum()
+    factor = np.power(1 / np.dot(weights, weights), -1.0 / 5)
+    variance = float(np.cov(times[None, :], rowvar=True, bias=False, aweights=weights))
+    if not variance > 0:
+        return None
+    bandwidth = np.sqrt(variance * factor**2)
+    support = np.linspace(times.min() - bandwidth * 2, times.max() + bandwidth * 2, 100)
+
+    scale = math.sqrt(variance) * factor
+    inverse = 1 / scale  # the triangular solve multiplies by the reciprocal
+    residuals = (times * inverse)[:, None] - support * inverse
+    exponents = (-(residuals * residuals) / 2.0).ravel().tolist()
+    kernels = np.array([math.exp(value) for value in exponents]).reshape(residuals.shape)
+    kernels *= math.pow(2 * math.pi, -0.5) / scale
+    density = np.zeros(len(support))
+    for weight, kernel in zip(weights, kernels, strict=True):
+        density += weight * kernel
+    return support, density
+
+
+def _outline_gray(palette: dict[str, str]) -> tuple[float, float, float]:
+    """seaborn's ``"auto"`` outline: 0.6 of the darkest palette color's lightness."""
+    from colorsys import rgb_to_hls
+
+    from matplotlib.colors import to_rgb
+
+    lightness = min(rgb_to_hls(*to_rgb(color))[1] for color in palette.values()) * 0.6
+    return lightness, lightness, lightness
+
+
+def _swarm_x(xyr: np.ndarray) -> list[float]:
+    """Center each point (pixels, sorted by y) as closely as its neighbours allow.
+
+    seaborn 0.13 ``Beeswarm.beeswarm`` on Python floats. The candidates are
+    ordered by ``np.argsort`` as there: left and right ones tie often, and its
+    order of ties decides the side.
+
+    Raises:
+        RuntimeError: No candidate is free (seaborn's error).
+    """
+    from math import sqrt
+
+    rows = xyr.tolist()
+    midline = rows[0][0]
+    placed = [tuple(rows[0])]
+    for x_i, y_i, r_i in rows[1:]:
+        neighbors = []
+        for other in reversed(placed):
+            if y_i - other[1] >= r_i + other[2]:
+                break
+            neighbors.append(other)
+        if not neighbors:
+            placed.append((x_i, y_i, r_i))
+            continue
+        neighbors.reverse()
+        candidates = [x_i]
+        left_first = True
+        limits = []
+        for x_j, y_j, r_j in neighbors:
+            dy = y_i - y_j
+            reach = r_i + r_j
+            dx = sqrt(max(reach**2 - dy**2, 0)) * 1.05
+            candidates += (x_j - dx, x_j + dx) if left_first else (x_j + dx, x_j - dx)
+            left_first = not left_first
+            limits.append((x_j, dy * dy, reach * reach))
+        for index in np.argsort([abs(x - midline) for x in candidates]).tolist():
+            x = candidates[index]
+            if all((x_j - x) * (x_j - x) + dy2 >= needed for x_j, dy2, needed in limits):
+                placed.append((x, y_i, r_i))
+                break
+        else:
+            raise RuntimeError("No non-overlapping candidates found. This should not happen.")
+    return [point[0] for point in placed]
+
+
+def _swarm_on_draw(points: Any, center: float, width: float) -> None:
+    """Make ``points`` swarm around ``center`` at every draw, as seaborn's do.
+
+    The layout depends on the pixel positions, so each draw checks them; an
+    unchanged layout (most draws) reuses the positions of the last one.
+    """
+    last: dict[bytes, np.ndarray] = {}
+
+    def draw(points: Any, renderer: Any) -> None:
+        ax = points.axes
+        offsets = points.get_offsets()
+        offsets[:, 0] = center
+        data = np.asarray(offsets)
+        sizes = np.broadcast_to(points.get_sizes(), len(data))
+        radii = (np.sqrt(sizes) + points.get_linewidth().item()) / 2 * (ax.figure.dpi / 72)
+        xyr = np.c_[ax.transData.transform(data), radii]
+        key = xyr.tobytes()
+        if key not in last:
+            order = np.argsort(xyr[:, 1])
+            placed = xyr[:, :2].copy()
+            placed[order, 0] = _swarm_x(xyr[order])
+            last.clear()
+            last[key] = placed
+        x = ax.transData.inverted().transform(last[key])[:, 0]
+
+        # Points beyond the category's share of the axis stop at its edge.
+        scale = ax.xaxis.get_transform()
+        middle, unscale = scale.transform(center), scale.inverted().transform
+        low, high = unscale(middle - width / 2), unscale(middle + width / 2)
+        outside = (x < low) | (x > high)
+        x = np.clip(x, low, high)
+        if outside.mean() > 0.05:
+            warnings.warn(
+                f"{outside.mean():.1%} of the points cannot be placed; you may want "
+                "to decrease the size of the markers or use stripplot.",
+                UserWarning,
+                stacklevel=1,
+            )
+        points.set_offsets(np.ma.column_stack([x, offsets[:, 1]]))
+        ax.update_datalim(points.get_datalim(ax.transData))
+        super(points.__class__, points).draw(renderer)
+
+    points.draw = draw.__get__(points)
+
+
+def _compound_levels(
+    laps: pd.DataFrame, compound_palette: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
+    """The compounds of the distribution's legend and a palette that has them all.
+
+    Soft, medium and hard always, and every other compound of the plotted laps.
+    """
+    plotted = laps.loc[laps["LapTime(s)"].notna(), "Compound"].dropna()
+    used = {*_COMPOUND_ORDER, *plotted.unique()}
+    levels = [name for name in _ALL_COMPOUNDS if name in used]
+    levels += sorted(used.difference(levels), key=str)
+    missing = {name: _UNKNOWN_COMPOUND_COLOR for name in levels if name not in compound_palette}
+    return levels, {**compound_palette, **missing}
+
+
+def _fade_violins(ax: Axes) -> None:
+    """Make the fills of seaborn's violins see-through and keep their outlines."""
+    for violin in ax.collections:
+        red, green, blue = np.asarray(violin.get_facecolor())[0, :3]
+        violin.set_facecolor((red, green, blue, _VIOLIN_ALPHA))
+
+
+def _draw_distribution(
+    ax: Axes,
+    laps: pd.DataFrame,
+    order: list[str],
+    driver_palette: dict[str, str],
+    compound_palette: dict[str, str],
+    compound_order: list[str] = _COMPOUND_ORDER,
+) -> bool:
+    """seaborn's ``violinplot`` + ``swarmplot`` of the chart, without seaborn.
+
+    Returns:
+        ``False``, with ``ax`` untouched, for a frame that only seaborn answers
+        (nothing to plot, no compound, a compound outside ``compound_order``,
+        a driver without a color).
+    """
+    from colorsys import hls_to_rgb, rgb_to_hls
+
+    from matplotlib.colors import to_rgb
+
+    laps = laps[["Driver", "LapTime(s)", "Compound"]]
+    # seaborn's hue levels: the categories, or the drivers in order of appearance
+    categorical = isinstance(laps["Driver"].dtype, pd.CategoricalDtype)
+    levels = list(
+        laps["Driver"].cat.categories if categorical else laps["Driver"].dropna().unique()
+    )
+    laps = laps[laps["Driver"].isin(order) & laps["LapTime(s)"].notna()]
+    drivers = laps["Driver"].to_numpy(dtype=object)
+    times = laps["LapTime(s)"].to_numpy(dtype=float)
+    compounds = laps["Compound"].to_numpy(dtype=object)
+    known = np.asarray(laps["Compound"].notna())
+    if (
+        len(set(order)) != len(order)
+        or not known.any()
+        or not np.isfinite(times).all()
+        or not set(compounds[known]) <= set(compound_order)
+        or not set(compound_order) <= set(compound_palette)
+        or not set(levels) <= set(driver_palette)
+        or not all(isinstance(name, str) for name in (*order, *levels))
+    ):
+        return False
+
+    ax.xaxis.update_units(list(order))
+    ax.yaxis.update_units(times)
+    width = 0.8
+    rows = [drivers == driver for driver in order]
+
+    # violinplot(inner=None, density_norm="area"): fills at 0.75 saturation.
+    # dodge=False: "auto" counts the unused (driver, hue) pairs of a session's
+    # categorical column and draws the violins at 1/20 of their width, off center.
+    linewidth = 1.25 * plt.rcParams["patch.linewidth"]
+    gray = _outline_gray(driver_palette)
+    for position, (driver, mask) in enumerate(zip(order, rows, strict=True)):
+        if not mask.any():
+            continue
+        middle = float(position)
+        outline = _violin_outline(times[mask])
+        if outline is None:
+            edges = [middle - width / 2, middle + width / 2]
+            ax.plot(edges, [times[mask].mean()] * 2, color=gray, linewidth=linewidth)
+            continue
+        support, density = outline
+        span = density / density.max() * (width / 2)
+        hue, light, saturation = rgb_to_hls(*to_rgb(driver_palette[driver]))
+        ax.fill_betweenx(
+            support,
+            middle - span,
+            middle + span,
+            facecolor=(*hls_to_rgb(hue, light, saturation * 0.75), _VIOLIN_ALPHA),
+            edgecolor=gray,
+            linewidth=linewidth,
+        )
+    ax.set_xlabel("Driver", visible=any(t.get_visible() for t in ax.get_xticklabels()))
+    ax.set_ylabel("LapTime(s)", visible=any(t.get_visible() for t in ax.get_yticklabels()))
+    ax.xaxis.grid(False)
+    ax.set_xlim(-0.5, len(ax.get_xticks()) - 0.5, auto=None)
+
+    # swarmplot(size=4, linewidth=0)
+    gray = _outline_gray(compound_palette)
+    for position, row in enumerate(rows):
+        mask = row & known
+        points = ax.scatter(
+            np.full(mask.sum(), float(position)),
+            times[mask],
+            color=None,
+            zorder=3,
+            s=16,
+            edgecolor=gray,
+            linewidth=0,
+        )
+        points.set_facecolor([compound_palette[name] for name in compounds[mask]])
+        if mask.sum() > 1:
+            _swarm_on_draw(points, float(position), width)
+    # Place the swarms (and extend the data limits) before the legend is added.
+    _common.lay_out(ax.figure)
+    for level in compound_order:
+        ax.add_artist(
+            Line2D(
+                [],
+                [],
+                linestyle="",
+                marker="o",
+                markersize=4.0,
+                markerfacecolor=compound_palette[level],
+                markeredgewidth=0,
+                markeredgecolor=gray,
+                zorder=3,
+                label=level,
+                color=compound_palette[level],
+            )
+        )
+    ax.legend(title="Compound")
+    ax.xaxis.grid(False)
+    ax.set_xlim(-0.5, len(ax.get_xticks()) - 0.5, auto=None)
+    return True
+
+
 def plot_driver_laptimes(
     year: int,
     event: str | int,
@@ -335,10 +718,6 @@ def plot_laptimes_distribution(
     Returns:
         The ``(fig, ax)`` pair.
     """
-    # seaborn pulls in scipy.stats (~0.85 s); only this chart and its sibling
-    # (distribution / heatmap) need it.
-    import seaborn as sns
-
     _common.setup_theme(color_scheme)
     sess = _common.load_session(year, event, session, enable_cache=enable_cache, lib=lib)
     finish_order = _common.finishing_order(sess, n_drivers)
@@ -351,35 +730,42 @@ def plot_laptimes_distribution(
     laps["LapTime(s)"] = laps["LapTime"].dt.total_seconds()
 
     fig, ax = plt.subplots(figsize=figsize if figsize is not None else _DISTRIBUTION_FIGSIZE)
-    sns.violinplot(
-        data=laps,
-        x="Driver",
-        y="LapTime(s)",
-        hue="Driver",
-        inner=None,
-        density_norm="area",
-        order=finish_order,
-        palette=_driver_colors(sess),
-        legend=False,
-        ax=ax,
-    )
-    sns.swarmplot(
-        data=laps,
-        x="Driver",
-        y="LapTime(s)",
-        order=finish_order,
-        hue="Compound",
-        palette=_compound_mapping(sess),
-        hue_order=_COMPOUND_ORDER,
-        linewidth=0,
-        size=4,
-        ax=ax,
-    )
+    driver_palette, compound_palette = _driver_colors(sess), _compound_mapping(sess)
+    compounds, compound_palette = _compound_levels(laps, compound_palette)
+    if not _draw_distribution(ax, laps, finish_order, driver_palette, compound_palette, compounds):
+        import seaborn as sns
+
+        sns.violinplot(
+            data=laps,
+            x="Driver",
+            y="LapTime(s)",
+            hue="Driver",
+            inner=None,
+            density_norm="area",
+            order=finish_order,
+            palette=driver_palette,
+            legend=False,
+            dodge=False,
+            ax=ax,
+        )
+        _fade_violins(ax)
+        sns.swarmplot(
+            data=laps,
+            x="Driver",
+            y="LapTime(s)",
+            order=finish_order,
+            hue="Compound",
+            palette=compound_palette,
+            hue_order=compounds,
+            linewidth=0,
+            size=4,
+            ax=ax,
+        )
 
     ax.set_xlabel("Driver")
     ax.set_ylabel("Lap Time (s)")
     fig.suptitle(f"{sess.event.year} {sess.event['EventName']} Lap Time Distributions")
-    sns.despine(left=True, bottom=True)
+    _despine_all_sides()
 
     return _common.finalize_figure(
         fig,
@@ -443,10 +829,6 @@ def plot_laptime_heatmap(
     Returns:
         The ``(fig, ax)`` pair.
     """
-    # seaborn pulls in scipy.stats (~0.85 s); only this chart and its sibling
-    # (distribution / heatmap) need it.
-    import seaborn as sns
-
     _common.setup_theme(color_scheme)
     sess = _common.load_session(year, event, session, enable_cache=enable_cache, lib=lib)
 
@@ -471,18 +853,16 @@ def plot_laptime_heatmap(
 
     vmax_multiplier = laptime_cutoff if laptime_cutoff is not None else 1.07
     fig, ax = plt.subplots(figsize=figsize if figsize is not None else _HEATMAP_FIGSIZE)
-    sns.heatmap(
+    _draw_heatmap(
+        ax,
         heatmap_data,
         cmap=cmap,
         vmin=fastest_lap,
         vmax=fastest_lap * vmax_multiplier,
-        cbar_kws={"label": "Lap Time (seconds)", "aspect": 40},
-        linewidths=0.5,
         # Cell separators show the canvas through the gaps: use the theme's
         # figure background rather than a fixed dark grey.
         linecolor=plt.rcParams["figure.facecolor"],
         xticklabels=xticklabels,
-        ax=ax,
     )
 
     ax.set_xlabel("Lap Number", fontsize=12, fontweight="bold")

@@ -1,0 +1,52 @@
+{
+ "lib": "polars",
+ "pairs": 8,
+ "control_src": "~/.cache/tif1-perf/mycenae/control/src",
+ "candidate_src": "~/.cache/tif1-perf/mycenae/M11/src",
+ "summary": {
+  "all_tel": {
+   "import": {
+    "control_median": 12.9,
+    "candidate_median": 13.0,
+    "control_min": 12.8,
+    "candidate_min": 12.6,
+    "candidate_faster_pairs": "3/8"
+   },
+   "get_session": {
+    "control_median": 130.1,
+    "candidate_median": 126.8,
+    "control_min": 126.2,
+    "candidate_min": 124.9,
+    "candidate_faster_pairs": "6/8"
+   },
+   "laps": {
+    "control_median": 5.6,
+    "candidate_median": 5.7,
+    "control_min": 5.5,
+    "candidate_min": 5.5,
+    "candidate_faster_pairs": "4/8"
+   },
+   "all_tel": {
+    "control_median": 116.7,
+    "candidate_median": 83.2,
+    "control_min": 102.9,
+    "candidate_min": 71.4,
+    "candidate_faster_pairs": "8/8"
+   },
+   "in_process_total": {
+    "control_median": 265.1,
+    "candidate_median": 232.2,
+    "control_min": 247.7,
+    "candidate_min": 216.6,
+    "candidate_faster_pairs": "8/8"
+   },
+   "process_wall": {
+    "control_median": 347.8,
+    "candidate_median": 311.9,
+    "control_min": 324.4,
+    "candidate_min": 280.5,
+    "candidate_faster_pairs": "8/8"
+   }
+  }
+ }
+}

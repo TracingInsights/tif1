@@ -1,0 +1,261 @@
+{
+ "args": {
+  "child": "",
+  "base": "",
+  "verify": false,
+  "lib": "polars",
+  "reps": 8,
+  "cache": "~/.cache/tif1-perf/mycenae/cache/warm",
+  "control_src": "~/.cache/tif1-perf/mycenae/control/src",
+  "candidate_src": "~/.cache/tif1-perf/mycenae/M12/src",
+  "workloads": "driver_tel_x2",
+  "link_mbps": 10.0,
+  "conn_mbps": 6.0,
+  "rtt_ms": 30.0,
+  "out": ".agents/perf-mycenae/M12_cold_driver_tel_x2.json",
+  "log_paths": false
+ },
+ "summary": {
+  "driver_tel_x2": {
+   "medians": {
+    "control": {
+     "wall": 1487.7,
+     "get_session": 139.2,
+     "laps": 36.3,
+     "tel": 511.9,
+     "tel2": 478.5,
+     "in_process": 1179.1,
+     "exit_hooks": 149.1
+    },
+    "candidate": {
+     "wall": 1375.3,
+     "get_session": 152.5,
+     "laps": 35.4,
+     "tel": 528.7,
+     "tel2": 460.0,
+     "in_process": 1183.0,
+     "exit_hooks": 55.8
+    }
+   },
+   "wins": {
+    "wall": 7,
+    "get_session": 3,
+    "laps": 5,
+    "tel": 3,
+    "tel2": 6,
+    "in_process": 4,
+    "exit_hooks": 8
+   },
+   "imports": {
+    "control": {
+     "numpy": 8,
+     "pyarrow": 8,
+     "niquests": 8
+    },
+    "candidate": {
+     "numpy": 8,
+     "pyarrow": 0,
+     "niquests": 8
+    }
+   },
+   "runs": {
+    "control": [
+     {
+      "wall": 1807.94,
+      "get_session": 231.53,
+      "laps": 46.22,
+      "tel": 589.06,
+      "tel2": 569.0,
+      "in_process": 1442.72,
+      "exit_hooks": 158.35,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     },
+     {
+      "wall": 1504.04,
+      "get_session": 131.5,
+      "laps": 29.72,
+      "tel": 511.47,
+      "tel2": 470.75,
+      "in_process": 1147.16,
+      "exit_hooks": 235.28,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     },
+     {
+      "wall": 1489.88,
+      "get_session": 133.83,
+      "laps": 36.2,
+      "tel": 497.98,
+      "tel2": 472.84,
+      "in_process": 1144.52,
+      "exit_hooks": 209.95,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     },
+     {
+      "wall": 1435.67,
+      "get_session": 152.12,
+      "laps": 36.46,
+      "tel": 512.24,
+      "tel2": 506.4,
+      "in_process": 1210.98,
+      "exit_hooks": 97.3,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     },
+     {
+      "wall": 1572.64,
+      "get_session": 144.26,
+      "laps": 32.16,
+      "tel": 548.33,
+      "tel2": 486.05,
+      "in_process": 1214.8,
+      "exit_hooks": 197.5,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     },
+     {
+      "wall": 1485.45,
+      "get_session": 140.93,
+      "laps": 38.22,
+      "tel": 551.48,
+      "tel2": 484.15,
+      "in_process": 1218.5,
+      "exit_hooks": 139.8,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     },
+     {
+      "wall": 1386.05,
+      "get_session": 137.48,
+      "laps": 39.16,
+      "tel": 487.0,
+      "tel2": 466.3,
+      "in_process": 1133.67,
+      "exit_hooks": 123.28,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     },
+     {
+      "wall": 1340.31,
+      "get_session": 136.9,
+      "laps": 32.58,
+      "tel": 459.67,
+      "tel2": 469.62,
+      "in_process": 1102.55,
+      "exit_hooks": 92.44,
+      "numpy": true,
+      "pyarrow": true,
+      "niquests": true
+     }
+    ],
+    "candidate": [
+     {
+      "wall": 1376.97,
+      "get_session": 155.12,
+      "laps": 42.64,
+      "tel": 539.86,
+      "tel2": 454.17,
+      "in_process": 1195.71,
+      "exit_hooks": 59.12,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     },
+     {
+      "wall": 1307.84,
+      "get_session": 133.9,
+      "laps": 35.12,
+      "tel": 506.33,
+      "tel2": 455.36,
+      "in_process": 1134.41,
+      "exit_hooks": 50.41,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     },
+     {
+      "wall": 1395.99,
+      "get_session": 157.95,
+      "laps": 35.66,
+      "tel": 531.94,
+      "tel2": 463.57,
+      "in_process": 1192.92,
+      "exit_hooks": 65.29,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     },
+     {
+      "wall": 1327.43,
+      "get_session": 140.67,
+      "laps": 33.26,
+      "tel": 522.46,
+      "tel2": 458.09,
+      "in_process": 1158.24,
+      "exit_hooks": 45.42,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     },
+     {
+      "wall": 1426.43,
+      "get_session": 151.01,
+      "laps": 52.63,
+      "tel": 578.72,
+      "tel2": 452.84,
+      "in_process": 1239.16,
+      "exit_hooks": 54.02,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     },
+     {
+      "wall": 1394.47,
+      "get_session": 153.91,
+      "laps": 44.68,
+      "tel": 533.79,
+      "tel2": 461.94,
+      "in_process": 1198.54,
+      "exit_hooks": 49.33,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     },
+     {
+      "wall": 1373.55,
+      "get_session": 133.78,
+      "laps": 28.48,
+      "tel": 525.52,
+      "tel2": 481.65,
+      "in_process": 1173.13,
+      "exit_hooks": 64.53,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     },
+     {
+      "wall": 1364.51,
+      "get_session": 155.85,
+      "laps": 32.44,
+      "tel": 498.97,
+      "tel2": 473.06,
+      "in_process": 1164.02,
+      "exit_hooks": 57.63,
+      "numpy": true,
+      "pyarrow": false,
+      "niquests": true
+     }
+    ]
+   }
+  }
+ }
+}

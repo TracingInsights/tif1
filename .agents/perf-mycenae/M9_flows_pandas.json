@@ -1,0 +1,248 @@
+{
+ "lib": "pandas",
+ "pairs": 8,
+ "flows": {
+  "tel_methods": {
+   "wall": [
+    565.6,
+    536.9,
+    7
+   ],
+   "load": [
+    22.0,
+    14.8,
+    6
+   ],
+   "pick_fastest": [
+    1.0,
+    1.0,
+    2
+   ],
+   "pick_fastest (2nd)": [
+    0.3,
+    0.3,
+    0
+   ],
+   "lap.get_telemetry": [
+    47.8,
+    25.9,
+    3
+   ],
+   "lap.get_telemetry (2nd)": [
+    0.0,
+    0.0,
+    1
+   ],
+   "lap.get_car_data": [
+    0.0,
+    0.0,
+    0
+   ],
+   "lap.get_car_data (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "lap.get_pos_data": [
+    0.0,
+    0.0,
+    0
+   ],
+   "lap.get_pos_data (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "laps.get_pos_data": [
+    9.4,
+    9.2,
+    3
+   ],
+   "laps.get_pos_data (2nd)": [
+    1.4,
+    1.5,
+    1
+   ],
+   "laps.get_car_data": [
+    1.1,
+    1.2,
+    2
+   ],
+   "laps.get_car_data (2nd)": [
+    1.1,
+    1.1,
+    2
+   ],
+   "add_distance": [
+    0.6,
+    0.6,
+    1
+   ],
+   "add_distance (2nd)": [
+    0.4,
+    0.4,
+    1
+   ],
+   "add_relative_distance": [
+    0.3,
+    0.3,
+    0
+   ],
+   "add_relative_distance (2nd)": [
+    0.3,
+    0.3,
+    1
+   ],
+   "add_differential_distance": [
+    0.4,
+    0.4,
+    2
+   ],
+   "add_differential_distance (2nd)": [
+    0.4,
+    0.4,
+    2
+   ],
+   "integrate_distance": [
+    0.2,
+    0.2,
+    1
+   ],
+   "integrate_distance (2nd)": [
+    0.1,
+    0.2,
+    1
+   ],
+   "calculate_differential_distance": [
+    0.1,
+    0.1,
+    0
+   ],
+   "calculate_differential_distance (2nd)": [
+    0.1,
+    0.1,
+    0
+   ],
+   "fill_missing": [
+    0.7,
+    0.6,
+    5
+   ],
+   "fill_missing (2nd)": [
+    0.5,
+    0.5,
+    1
+   ],
+   "add_driver_ahead": [
+    0.0,
+    0.0,
+    0
+   ],
+   "add_driver_ahead (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "calculate_driver_ahead": [
+    0.3,
+    0.3,
+    1
+   ],
+   "calculate_driver_ahead (2nd)": [
+    0.2,
+    0.2,
+    0
+   ],
+   "add_track_status": [
+    1.6,
+    1.6,
+    1
+   ],
+   "add_track_status (2nd)": [
+    0.7,
+    0.7,
+    3
+   ],
+   "get_first_non_zero_time_index": [
+    0.1,
+    0.1,
+    0
+   ],
+   "get_first_non_zero_time_index (2nd)": [
+    0.1,
+    0.1,
+    0
+   ],
+   "merge_channels": [
+    1.7,
+    1.7,
+    2
+   ],
+   "merge_channels (2nd)": [
+    1.6,
+    1.6,
+    3
+   ],
+   "resample_rule": [
+    2.0,
+    2.0,
+    2
+   ],
+   "resample_rule (2nd)": [
+    1.5,
+    1.5,
+    1
+   ],
+   "resample_ref": [
+    8.3,
+    1.9,
+    8
+   ],
+   "resample_ref (2nd)": [
+    5.6,
+    1.6,
+    8
+   ],
+   "slice_by_lap": [
+    0.6,
+    0.6,
+    1
+   ],
+   "slice_by_lap (2nd)": [
+    0.5,
+    0.5,
+    2
+   ],
+   "session.car_data": [
+    8.8,
+    8.6,
+    5
+   ],
+   "session.car_data (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "session.pos_data": [
+    0.0,
+    0.0,
+    0
+   ],
+   "session.pos_data (2nd)": [
+    0.0,
+    0.0,
+    0
+   ],
+   "total": [
+    493.5,
+    473.0,
+    6
+   ],
+   "rss_mb": [
+    141.0,
+    140.5,
+    4
+   ]
+  }
+ }
+}
