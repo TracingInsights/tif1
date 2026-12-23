@@ -285,6 +285,10 @@ def _direct_frame_from_columns(
         else:
             if len(column) != n_rows:
                 raise ValueError("column length mismatch")
+            if isinstance(column.dtype, (pd.DatetimeTZDtype, pd.PeriodDtype)):
+                # pandas keeps these two in 2-D blocks: a 1-D one breaks the
+                # next row selection. The public route shapes them.
+                raise ValueError("column needs a 2-D block")
             ea_columns.append((position, column))
             continue
         if arr.ndim != 1 or arr.shape[0] != n_rows:

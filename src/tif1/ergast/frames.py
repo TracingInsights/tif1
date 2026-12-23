@@ -10,14 +10,80 @@ while pandas imports (``interface._execute_overlapped``). Their public path,
 
 from __future__ import annotations
 
+import datetime
+import math
 from typing import Any, ClassVar, Self, cast
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from tif1.ergast import structure
 from tif1.ergast.interface import ErgastResponseMixin
 
 _PUBLIC_MODULE = "tif1.ergast.interface"
+_MISSING_KINDS = {type(None), float}
+_ArrowStringArray: Any = pd.arrays.ArrowStringArray  # the stubs lack ``dtype=``
+
+
+def _typed_columns(columns: dict[str, list]) -> dict[str, Any]:
+    """Flattened columns as the arrays pandas infers from them (Mycenae M6).
+
+    pandas converts every list to an object array and inspects its cells; the
+    cast functions leave few kinds of cells, so one ``set`` of types names the
+    array. A column of unclear kind stays a list for pandas to infer.
+    """
+    typed: dict[str, Any] = {}
+    str_dtype: Any = None
+    for name, values in columns.items():
+        kinds = set(map(type, values))
+        if str_dtype is None and str in kinds:
+            # What pandas infers for text under the options in force; the
+            # frame's other text columns take the same dtype.
+            inferred = pd.Series(values).array
+            array = inferred if type(inferred) is _ArrowStringArray else None
+            str_dtype = None if array is None else array.dtype
+        else:
+            array = _typed_array(values, kinds, str_dtype)
+        typed[name] = values if array is None else array
+    return typed
+
+
+def _none_for_nan(values: list) -> list:
+    """``values`` with ``None`` for the NaN filler (numpy reads only ``None`` as NaT)."""
+    return [None if type(v) is float and math.isnan(v) else v for v in values]
+
+
+def _typed_array(values: list, kinds: set[type], str_dtype: Any) -> Any:
+    """The array of a column whose cells are of one clean kind, else None."""
+    try:
+        if kinds in ({str}, {str, float}):
+            cells = pa.array(values, type=pa.large_string(), from_pandas=True)
+            return _ArrowStringArray(cells, dtype=str_dtype)
+        if kinds == {int}:
+            return np.array(values, dtype="int64")
+        if kinds == {float}:
+            return np.array(values, dtype="float64")
+        if kinds == {int, float}:
+            array = np.array(values, dtype="float64")
+            # Beyond 2**53 the integers are not exact: leave them to pandas.
+            return array if np.nanmax(np.abs(array)) < 2**53 else None
+        missing = kinds & _MISSING_KINDS
+        if kinds - missing == {datetime.timedelta}:
+            cells = _none_for_nan(values) if float in missing else values
+            return np.array(cells, dtype="m8[us]")
+        if kinds - missing == {datetime.datetime}:
+            cells = _none_for_nan(values) if float in missing else values
+            if any(v is not None and v.tzinfo is not None for v in cells):
+                return None
+            return np.array(cells, dtype="M8[us]")
+        if kinds - missing == {datetime.time}:
+            array = np.empty(len(values), dtype=object)
+            array[:] = values
+            return array
+    except (OverflowError, TypeError, ValueError):
+        pass
+    return None
 
 
 class ErgastResultFrame(pd.DataFrame):
@@ -51,6 +117,8 @@ class ErgastResultFrame(pd.DataFrame):
             if category is None:
                 raise ValueError("`category` is required to build a frame from `response`.")
             data = self._prepare_response(response, category, auto_cast)
+            if not kwargs:  # index=, columns=, dtype=, copy= act on the lists
+                data = _typed_columns(data)
         cast(Any, super()).__init__(data, **kwargs)
 
     @classmethod

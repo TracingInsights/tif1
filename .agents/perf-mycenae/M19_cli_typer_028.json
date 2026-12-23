@@ -1,0 +1,53 @@
+{
+ "rounds": 20,
+ "commands": {
+  "--help": {
+   "0.27.2": {
+    "median": 169.3,
+    "min": 161.3,
+    "faster_than_first": 0,
+    "pydantic": false,
+    "same_output": true
+   },
+   "0.28.0": {
+    "median": 167.8,
+    "min": 161.4,
+    "faster_than_first": 12,
+    "pydantic": false,
+    "same_output": true
+   }
+  },
+  "events": {
+   "0.27.2": {
+    "median": 134.5,
+    "min": 128.0,
+    "faster_than_first": 0,
+    "pydantic": false,
+    "same_output": true
+   },
+   "0.28.0": {
+    "median": 132.2,
+    "min": 128.4,
+    "faster_than_first": 10,
+    "pydantic": false,
+    "same_output": true
+   }
+  },
+  "results": {
+   "0.27.2": {
+    "median": 316.7,
+    "min": 281.9,
+    "faster_than_first": 0,
+    "pydantic": false,
+    "same_output": true
+   },
+   "0.28.0": {
+    "median": 317.2,
+    "min": 282.2,
+    "faster_than_first": 13,
+    "pydantic": false,
+    "same_output": true
+   }
+  }
+ }
+}

@@ -1,0 +1,63 @@
+{
+ "lib": "polars",
+ "runs": 8,
+ "online": false,
+ "cells": {
+  "kernel/loop/control": {
+   "wall": 666.7,
+   "import_jupyter": 428.0,
+   "get_session": 93.5,
+   "first": 9.3,
+   "second": 1.0,
+   "new_session": 2.0,
+   "tif1_total": 538.3,
+   "total": 585.6,
+   "net": 0.0
+  },
+  "kernel/loop/candidate": {
+   "wall": 659.7,
+   "import_jupyter": 95.1,
+   "get_session": 386.9,
+   "first": 42.5,
+   "second": 1.4,
+   "new_session": 3.0,
+   "tif1_total": 552.3,
+   "total": 589.6,
+   "net": 0.0,
+   "won": {
+    "wall": 3,
+    "first": 0,
+    "second": 2,
+    "new_session": 0
+   }
+  },
+  "cards/loop/control": {
+   "wall": 644.1,
+   "import_jupyter": 404.0,
+   "get_session": 92.8,
+   "first": 9.3,
+   "second": 1.0,
+   "new_session": 2.0,
+   "tif1_total": 515.5,
+   "total": 562.3,
+   "net": 0.0
+  },
+  "cards/loop/candidate": {
+   "wall": 264.6,
+   "import_jupyter": 23.9,
+   "get_session": 103.4,
+   "first": 9.3,
+   "second": 1.0,
+   "new_session": 1.9,
+   "tif1_total": 148.2,
+   "total": 191.1,
+   "net": 0.0,
+   "won": {
+    "wall": 8,
+    "first": 3,
+    "second": 5,
+    "new_session": 5
+   }
+  }
+ }
+}

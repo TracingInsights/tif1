@@ -40,15 +40,35 @@ def _standings_payload(kind: str, year: int, round_number: int | None) -> dict[s
     ).payload
 
 
-def _as_lib(frame: Any, lib: Literal["pandas", "polars"] | None) -> DataFrame:
+def _native_polars_frame(payload: dict[str, Any], kind: str) -> DataFrame | None:
+    """The polars standings without pandas (Mycenae M5), ``None`` when pandas has to type them."""
+    from tif1.ergast.polars_frames import native_frame
+
+    rows = standings_records(payload, kind, native=True)
+    if not rows:
+        return None
+    columns = {name: [row[name] for row in rows] for name in rows[0]}
+    births = columns.get("DateOfBirth")
+    if births is not None and all(value is None for value in births):
+        return None  # still a datetime column in pandas
+    return native_frame(columns)
+
+
+def _standings_frame(
+    kind: str, year: int, round_number: int | None, lib: Literal["pandas", "polars"] | None
+) -> DataFrame:
     from tif1.config import get_config
 
+    payload = _standings_payload(kind, year, round_number)
     resolved = lib if lib is not None else get_config().get("lib", "pandas")
-    if resolved == "polars":
-        from tif1.core_utils.backend_conversion import pandas_to_polars
+    if resolved != "polars":
+        return build_standings_frame(payload, kind)
+    native = _native_polars_frame(payload, kind)
+    if native is not None:
+        return native
+    from tif1.core_utils.backend_conversion import pandas_to_polars
 
-        return pandas_to_polars(frame)
-    return frame
+    return pandas_to_polars(build_standings_frame(payload, kind))
 
 
 def get_driver_standings(
@@ -73,7 +93,7 @@ def get_driver_standings(
         ``FirstName``, ``LastName``, ``FullName``, ``DateOfBirth``,
         ``DriverNationality``, ``TeamIds``, ``TeamNames`` and ``DriverUrl``.
     """
-    return _as_lib(build_standings_frame(_standings_payload("driver", year, round), "driver"), lib)
+    return _standings_frame("driver", year, round, lib)
 
 
 def get_constructor_standings(
@@ -94,9 +114,7 @@ def get_constructor_standings(
         ``Points``, ``Wins``, ``TeamId``, ``TeamName``, ``TeamNationality``
         and ``TeamUrl``.
     """
-    return _as_lib(
-        build_standings_frame(_standings_payload("constructor", year, round), "constructor"), lib
-    )
+    return _standings_frame("constructor", year, round, lib)
 
 
 def standings_rows(

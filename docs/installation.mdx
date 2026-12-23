@@ -125,7 +125,7 @@ For permanent settings, create a `.tif1rc` (JSON) file in the home directory:
     "Database is locked" errors show that multiple processes write to the cache at the same time. `tif1` uses WAL mode to reduce this problem. Very high concurrency on slow disks can still trigger the error.
   </Accordion>
   <Accordion title="Polars Version Mismatch">
-    `tif1` requires `polars>=2.0.0,<3` and installs it automatically. Polars 1.x is not supported. Upgrade an older installation with `pip install -U "polars>=2.0.0,<3"`.
+    `tif1` requires `polars>=2.2.0,<3` and installs it automatically. Polars 1.x is not supported. Upgrade an older installation with `pip install -U "polars>=2.2.0,<3"`.
   </Accordion>
 </AccordionGroup>
 

@@ -1,0 +1,33 @@
+{
+ "session": "R",
+ "pairs": 8,
+ "charts": {
+  "plot_downforce_levels": {
+   "first call": [
+    348.0,
+    244.9,
+    8
+   ],
+   "first savefig": [
+    211.2,
+    209.3,
+    6
+   ],
+   "call + savefig": [
+    560.2,
+    455.3,
+    8
+   ],
+   "second call": [
+    286.0,
+    177.1,
+    8
+   ],
+   "process wall": [
+    1714.7,
+    1460.1,
+    8
+   ]
+  }
+ }
+}

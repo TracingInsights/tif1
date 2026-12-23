@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import bisect
 import datetime as dt
+import functools
 import itertools
 import math
+import operator
 import re
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -45,7 +47,7 @@ if TYPE_CHECKING:
     import numpy as np
 else:
     # numpy loads on the first rare path that needs it (multi-driver joins,
-    # track status, unsorted clocks, frames above ``_LIST_KERNEL_MAX_ROWS``);
+    # unsorted clocks, frames above ``_LIST_KERNEL_MAX_ROWS``);
     # the laps read back from the tier, the lap selections (Series masks) and
     # the common telemetry arithmetic (Series kernels and lists) never do.
     np = lazy_module("numpy", globals(), "np")
@@ -897,69 +899,49 @@ def _session_weather_table(session: Any) -> pl.DataFrame | None:
     return weather if "Time" in weather.columns else None
 
 
-def _weather_sample_positions(
-    weather: pl.DataFrame, starts: pl.Series, ends: pl.Series
-) -> pl.Series:
-    """Row of each lap's weather sample in ``weather`` (null when none).
+def _weather_sample_rows(
+    times: list[int | None], starts: Iterable[int | None], ends: Iterable[int | None]
+) -> list[int | None]:
+    """Row of each lap's weather sample in a table with these ``times`` (``None``: no sample).
 
     fastf1's ``Lap.get_weather_data`` rule with two sorted searches: the first
     sample within ``[start, end]``, else the last sample at or before ``end``;
     a lap without a start takes the latter, a lap without an end has none,
-    and a sample without a time is never picked. ``starts``/``ends`` are ns.
+    and a sample without a time is never picked. Everything is in ns.
     """
-    values, present = _int_values(_ns_series(weather, "Time"))
-    if present.all() and bool((values[1:] >= values[:-1]).all()):
-        order: np.ndarray | None = None  # sorted position -> table row (identity: sorted)
-        times = values
-    else:  # samples without a time dropped, the rest in time order (stable)
-        order = np.flatnonzero(present)
-        order = order[np.argsort(values[order], kind="stable")]
-        times = values[order]
-    n = times.size
-    if n == 0:
-        return _full_series("rows", None, starts.len(), pl.Int64)
-    start, has_start = _int_values(starts)
-    end, has_end = _int_values(ends)
-    first = np.searchsorted(times, start, side="left")
-    after_end = np.searchsorted(times, end, side="right")
-    take_first = has_start & has_end & (first < n) & (times[np.minimum(first, n - 1)] <= end)
-    take_last = ~take_first & has_end & (after_end > 0)
-    rows = np.where(take_first, first, np.where(take_last, after_end - 1, -1))
-    if order is not None:
-        rows = np.where(rows >= 0, order[np.maximum(rows, 0)], -1)
-    # -1 (no sample) as null: through NaN, exact for row numbers.
-    return pl.Series("rows", np.where(rows >= 0, rows, np.nan), nan_to_null=True).cast(pl.Int64)
-
-
-def _weather_sample_row(times: list[int | None], start: int | None, end: int | None) -> int | None:
-    """:func:`_weather_sample_positions` for one lap, on the table's times as a list (ns)."""
-    if end is None:
-        return None
+    # Tied times keep the table's order (the row is the second sort key).
     ordered = sorted((time, row) for row, time in enumerate(times) if time is not None)
     keys = [time for time, _ in ordered]
-    if start is not None:
-        first = bisect.bisect_left(keys, start)
-        if first < len(keys) and keys[first] <= end:
-            return ordered[first][1]
-    last = bisect.bisect_right(keys, end) - 1
-    return ordered[last][1] if last >= 0 else None
+    n = len(keys)
+    rows: list[int | None] = []
+    for start, end in zip(starts, ends, strict=True):
+        position = -1
+        if end is not None:
+            if start is not None:
+                first = bisect.bisect_left(keys, start)
+                if first < n and keys[first] <= end:
+                    position = first
+            if position < 0:
+                position = bisect.bisect_right(keys, end) - 1
+        rows.append(ordered[position][1] if position >= 0 else None)
+    return rows
 
 
-def _weather_sample_frame(weather: pl.DataFrame, positions: pl.Series) -> pl.DataFrame:
-    """``weather``'s rows at ``positions`` (null: all-null row) as the sample columns.
+def _weather_sample_frame(weather: pl.DataFrame, rows: list[int | None]) -> pl.DataFrame:
+    """``weather``'s ``rows`` (``None``: an all-null row) as the sample columns.
 
     ``Time`` becomes ``Duration("ns")``; the channels keep the table's dtypes
     and a channel the table lacks is null.
     """
     columns: list[pl.Series] = []
-    index = positions.cast(pl.get_index_type())
+    index = _index_series(rows)
     for column, dtype in _WEATHER_SAMPLE_SCHEMA.items():
         if column in weather.columns:
-            values = weather.get_column(column)[index]  # a null position: a null row
+            values = weather.get_column(column)[index]  # a null index: a null row
             if column == "Time":
                 values = values.cast(_DURATION_NS)
         else:
-            values = _full_series(column, None, positions.len(), dtype)
+            values = _full_series(column, None, len(rows), dtype)
         columns.append(values)
     return pl.DataFrame(columns)
 
@@ -1437,22 +1419,19 @@ class PolarsTelemetry(_TIF1Frame):
         assert isinstance(table, pl.DataFrame)
         assert reference is not None
         times = _series_ns(table.get_column("Time"))
-        present = _present_values(times)
-        if not present.any():
-            return _full_series("TrackStatus", "1", self.height, pl.String)
         statuses = table.get_column("Status").cast(pl.String)
-        if not present.all():
-            keep = pl.Series(present)
-            times, statuses = times.filter(keep), statuses.filter(keep)
-        event_ns = times.to_numpy()
-        if bool((event_ns[1:] > event_ns[:-1]).all()):
+        if times.null_count():
+            present = _present_series(times)
+            times, statuses = times.filter(present), statuses.filter(present)
+        event_ns = times.to_list()
+        if not event_ns:
+            return _full_series("TrackStatus", "1", self.height, pl.String)
+        if all(map(operator.lt, event_ns, event_ns[1:])):
             # Strictly increasing event times (the order any sort gives): the
             # last event at or before each sample, floored at the first event
-            # for samples preceding every event.
-            samples, known = _int_values(_ns_series(self, reference))
-            samples = np.where(known, samples, event_ns[0])
-            index = np.maximum(np.searchsorted(event_ns, samples, side="right") - 1, 0)
-            return statuses[index].alias("TrackStatus")
+            # for samples preceding every event (or without a time).
+            rows = _last_event_rows(event_ns, _ns_series(self, reference))
+            return statuses[rows].alias("TrackStatus")
         # Tied or unordered event times: the sort decides which event wins.
         events = (
             table.select(
@@ -1730,6 +1709,9 @@ class PolarsTelemetry(_TIF1Frame):
         if "Date" not in self.columns:
             raise ValueError("'Date' is required to resample onto new reference dates")
         dates = new_date_ref if isinstance(new_date_ref, pl.Series) else pl.Series(new_date_ref)
+        eager = _resample_onto_dates_eager(self, dates)
+        if eager is not None:
+            return self._rewrap(eager)
         if isinstance(dates.dtype, pl.Datetime):
             dates_ns = dates.dt.replace_time_zone(None).dt.epoch("ns")
         elif dates.dtype.is_integer():
@@ -2048,6 +2030,27 @@ def _nearest_rows(clocks: pl.Series, keys: pl.Series) -> np.ndarray | pl.Series:
             closer_after = sorted_keys[after] - clock < clock - sorted_keys[after - 1]
             rows.append(after if closer_after else after - 1)
     return _index_series(rows)
+
+
+def _last_event_rows(event_ns: list[int], samples: pl.Series) -> pl.Series:
+    """Row of the last of the increasing ``event_ns`` at or before each sample (Int64 ns).
+
+    0 for a sample before every event and for a null one. That row is the
+    number of later events the sample has reached, so one comparison per
+    event inside the samples' range counts it: a lap crosses none to a few
+    of the session's status changes, and numpy is not needed.
+    """
+    height = samples.len()
+    nulls = samples.null_count()
+    if nulls == height:
+        return _full_series("rows", 0, height, _INDEX_DTYPE)
+    first, last = cast(int, samples.min()), cast(int, samples.max())
+    # Events every sample has reached; a null sample has reached none.
+    reached = 0 if nulls else max(bisect.bisect_right(event_ns, first) - 1, 0)
+    rows = _full_series("rows", reached, height, _INDEX_DTYPE)
+    for event in event_ns[reached + 1 : bisect.bisect_right(event_ns, last)]:
+        rows = rows + _filled(samples >= event).cast(_INDEX_DTYPE)
+    return rows
 
 
 def _edge_linear(
@@ -2389,6 +2392,140 @@ def _resample_eager(frame: pl.DataFrame, axis: str, step: int) -> pl.DataFrame |
         unit = _DATETIME_NS if isinstance(dtype, pl.Datetime) else _DURATION_NS
         out[column] = ns.cast(unit).cast(dtype)
     return pl.DataFrame([out[column] for column in frame.columns])
+
+
+def _date_fill_plan(knots: list[int], targets: list[int]) -> _LinearFill:
+    """``interpolate_by().forward_fill().backward_fill()`` of values at ``knots`` onto ``targets``.
+
+    Both are ascending ns (``knots``, at least one, may repeat; ``targets``
+    are unique). A target from the first to the last knot is interpolated
+    between the last knot at or before it and the next one; one beyond them
+    takes the first/last value.
+    """
+    m = len(knots)
+    order: list[int] = []
+    lo: list[int] = []
+    step: list[int] = []
+    steps: list[int] = []
+    for target in targets:
+        j = bisect.bisect_right(knots, target) - 1
+        if j < 0 or j == m - 1:
+            order.append(max(j, 0))
+            continue
+        order.append(m + len(lo))
+        lo.append(j)
+        step.append(target - knots[j])
+        steps.append(knots[j + 1] - knots[j])
+    if not lo:
+        return _LinearFill(_index_series(order), None, None, None, None)
+    return _LinearFill(
+        _index_series(order),
+        _index_series(lo),
+        _index_series([j + 1 for j in lo]),
+        pl.Series("", step, dtype=pl.Float64),
+        pl.Series("", steps, dtype=pl.Float64),
+    )
+
+
+def _resample_onto_dates_eager(frame: pl.DataFrame, dates: pl.Series) -> pl.DataFrame | None:
+    """:meth:`PolarsTelemetry._resample_onto_dates` on Series kernels and lists (no query plan).
+
+    Answers frames of at most :data:`_EAGER_RESAMPLE_MAX_ROWS` rows with
+    naive nanosecond clocks, a sorted ``Date`` without nulls and plain
+    channels, onto naive datetimes; None for anything else. The values are
+    the plan's: ``interpolate_by`` computes ``low + step * ((high - low) /
+    steps)`` as :func:`_linear_fill` does, and a held channel takes the last
+    value at or before the target, else its first value.
+    """
+    schema = frame.schema
+    height = frame.height
+    if not 0 < height <= _EAGER_RESAMPLE_MAX_ROWS or dates.len() > _EAGER_RESAMPLE_MAX_BINS:
+        return None
+    if not isinstance(dates.dtype, pl.Datetime) or dates.dtype.time_zone is not None:
+        return None
+    clocks = [column for column in _TIME_AXIS_COLUMNS if column in schema]
+    for column, dtype in schema.items():
+        if column in clocks:
+            if not isinstance(dtype, pl.Duration | pl.Datetime) or dtype.time_unit != "ns":
+                return None
+            if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+                return None
+        elif column == "__x" or not (
+            dtype.is_numeric() or dtype in (pl.String, pl.Categorical, pl.Boolean)
+        ):
+            return None
+    date_ns = frame.get_column("Date").cast(pl.Int64)
+    if date_ns.null_count() or not date_ns.is_sorted():
+        return None
+    wanted = set(dates.cast(_DATETIME_NS).cast(pl.Int64).to_list())
+    wanted.discard(None)
+    if not wanted:
+        return frame.clear()
+    x = date_ns.to_list()
+    targets = sorted(wanted)
+    if max(x[-1], targets[-1]) - min(x[0], targets[0]) >= 2**53:
+        return None  # beyond float64's exact integers the plan loses targets
+
+    shared_plan: _LinearFill | None = None  # of the channels without a missing value
+
+    def filled(values: pl.Series) -> pl.Series | None:
+        nonlocal shared_plan
+        valid = _valid_series(values)
+        if valid.all():
+            if shared_plan is None:
+                shared_plan = _date_fill_plan(x, targets)
+            return _linear_fill(values, shared_plan)
+        knots = [value for value, flag in zip(x, valid.to_list(), strict=True) if flag]
+        if not knots:
+            return None
+        return _linear_fill(values.filter(valid), _date_fill_plan(knots, targets))
+
+    n = len(targets)
+    held_rows: list[int] | None = None  # the row in force at each target (-1: none yet)
+    held_index: pl.Series | None = None
+    out: list[pl.Series] = []
+    for column, dtype in schema.items():
+        series = frame.get_column(column)
+        if column == "Date":
+            out.append(pl.Series(column, targets, dtype=pl.Int64).cast(dtype))
+        elif column in clocks:
+            clock = series.cast(pl.Int64)
+            anchor = cast("int | None", clock.min())
+            offsets = None if anchor is None else filled((clock - anchor).cast(pl.Float64))
+            if anchor is None or offsets is None:
+                out.append(_full_series(column, None, n, dtype))
+                continue
+            ns = [round(value) + anchor for value in offsets.to_list()]
+            out.append(pl.Series(column, ns, dtype=pl.Int64).cast(dtype))
+        elif _is_continuous(column, dtype):
+            values = filled(series.cast(pl.Float64))
+            if values is None:
+                missing = dtype if dtype.is_integer() else pl.Float64
+                out.append(_full_series(column, None, n, missing))
+            elif dtype.is_integer():
+                out.append(pl.Series(column, [round(v) for v in values.to_list()], dtype=dtype))
+            else:
+                out.append(values.alias(column))
+        else:
+            if held_rows is None:
+                held_rows = [bisect.bisect_right(x, target) - 1 for target in targets]
+            if not series.null_count():
+                if held_index is None:
+                    held_index = _index_series([max(row, 0) for row in held_rows])
+                out.append(series[held_index])
+                continue
+            present = _present_series(series)
+            first = _first_true(present)
+            if first is None:
+                out.append(_full_series(column, None, n, dtype))
+                continue
+            source: list[int] = []  # the row whose value is in force at each row
+            last = first
+            for row, flag in enumerate(present.to_list()):
+                last = row if flag else last
+                source.append(last)
+            out.append(series[_index_series([source[max(row, 0)] for row in held_rows])])
+    return pl.DataFrame(out)
 
 
 def _ref_lap_numbers(ref_laps: Any) -> list[int]:
@@ -2875,15 +3012,15 @@ class PolarsLaps(_TIF1Frame):
             if not keep.all():
                 positions = _true_positions(keep)
         rows = self.rows(named=True)
-        walk = _LapWalk(rows, positions)
+        # Mycenae M10: a lap slices its one-row frame out of this snapshot only
+        # when something reads it (the slice was most of the loop). The clone
+        # shares the columns and keeps the frame in step with ``rows`` whatever
+        # happens to this frame later.
+        walk = _LapWalk(self.clone(), rows, positions)
         if getattr(session, "_lazy_telemetry_refs", None) and "Driver" in self.columns:
             session._note_lazy_telemetry_walk(row.get("Driver") for row in rows)
         for position in positions:
-            lap = PolarsLap(
-                self.slice(position, 1), session=session, name=position, row=rows[position]
-            )
-            lap._walk = walk
-            yield IterLapResult(position, lap)
+            yield IterLapResult(position, PolarsLap._of_walk(walk, position, session))
 
     # -- telemetry ----------------------------------------------------------
 
@@ -3065,7 +3202,9 @@ class PolarsLaps(_TIF1Frame):
         weather = _session_weather_table(self.session)
         if weather is not None:
             starts, ends = self._weather_bounds()
-            return _weather_sample_frame(weather, _weather_sample_positions(weather, starts, ends))
+            times = _ns_series(weather, "Time").to_list()
+            rows = _weather_sample_rows(times, starts.to_list(), ends.to_list())
+            return _weather_sample_frame(weather, rows)
         if all(column in self.columns for column in ("WeatherTime", *WEATHER_COLUMNS)):
             return pl.DataFrame(
                 [
@@ -3113,9 +3252,13 @@ class _LapWalk:
     instead of one driver's row alone and then the rest.
     """
 
-    __slots__ = ("_positions", "_refs", "_rows")
+    __slots__ = ("_positions", "_refs", "_rows", "laps")
 
-    def __init__(self, rows: list[dict[str, Any]], positions: Iterable[int]) -> None:
+    def __init__(
+        self, laps: PolarsLaps, rows: list[dict[str, Any]], positions: Iterable[int]
+    ) -> None:
+        #: The laps as they were when the walk started (``rows`` in frame form).
+        self.laps = laps
         self._rows = rows
         self._positions = positions
         self._refs: list[tuple[str, int]] | None = None
@@ -3219,8 +3362,26 @@ class PolarsLap(_PolarsRow):
     """One lap (a one-row :class:`PolarsLaps`) with telemetry access."""
 
     _frame_class = PolarsLaps
-    # The iterlaps() walk this lap came from (None for a lap taken on its own).
+    # The iterlaps() walk this lap came from (None for a lap taken on its own)
+    # and its row in the walk's laps (``name`` is public and may be changed).
     _walk: _LapWalk | None = None
+    _position: int = 0
+
+    @classmethod
+    def _of_walk(cls, walk: _LapWalk, position: int, session: Any) -> Self:
+        """Lap ``position`` of an ``iterlaps()`` walk, without its one-row frame."""
+        lap = cls.__new__(cls)
+        lap._row = walk._rows[position]
+        lap.session = session
+        lap.name = position
+        lap._walk = walk
+        lap._position = position
+        return lap
+
+    @functools.cached_property
+    def _frame(self) -> Any:
+        """The one-row frame of a walk's lap, sliced on first use (else set by ``__init__``)."""
+        return cast(_LapWalk, self._walk).laps.slice(self._position, 1)
 
     @property
     def driver(self) -> str | None:
@@ -3243,13 +3404,18 @@ class PolarsLap(_PolarsRow):
         Raises:
             ValueError: The lap comes from ``df.f1`` on a frame without a session.
         """
-        self._frame._require_session("telemetry")
+        walk = self._walk
+        # The check reads the frame's attributes only: a walk's laps answer it
+        # for a lap whose one-row frame was never read.
+        frame = self.__dict__.get("_frame")
+        if frame is None:
+            frame = self._frame if walk is None else walk.laps
+        frame._require_session("telemetry")
         driver = self.driver
         lap_number = self.lap_number
         session = self.session
         if not driver or lap_number is None or session is None:
             return PolarsTelemetry._empty(session, driver)
-        walk = self._walk
         if walk is not None:
             ensure_walk = getattr(session, "_ensure_lazy_telemetry_walk", None)
             if callable(ensure_walk):
@@ -3310,7 +3476,7 @@ class PolarsLap(_PolarsRow):
         else:
             lap_time = _scalar_ns(row.get("LapTime"))
             end = None if start is None or lap_time is None else start + lap_time
-        position = _weather_sample_row(_ns_series(weather, "Time").to_list(), start, end)
+        position = _weather_sample_rows(_ns_series(weather, "Time").to_list(), [start], [end])[0]
         if position is None:
             return dict.fromkeys(_WEATHER_SAMPLE_SCHEMA)
         sample = weather.row(position, named=True)

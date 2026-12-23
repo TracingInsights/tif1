@@ -214,14 +214,14 @@ The tables of one session are small (about 1,100 laps, or 700-800 telemetry samp
 
 ### Installation
 
-Polars (`polars>=2.0.0,<3`) is installed with `tif1`. If it is missing, for example after a manual uninstall, reinstall it alongside tif1:
+Polars (`polars>=2.2.0,<3`) is installed with `tif1`. If it is missing, for example after a manual uninstall, reinstall it alongside tif1:
 
 ```bash
 # A normal install already includes polars
 pip install tif1
 
 # Restore polars if it was removed from the environment
-pip install "polars>=2.0.0,<3"
+pip install "polars>=2.2.0,<3"
 
 # Verify installation
 python -c "import polars as pl; print(pl.__version__)"
@@ -2142,7 +2142,7 @@ stats2 = get_driver_statistics(2024, "Monaco", "VER")
 **Solution**:
 ```bash
 # Restore the polars version tif1 declares
-pip install "polars>=2.0.0,<3"
+pip install "polars>=2.2.0,<3"
 
 # Verify installation
 python -c "import polars as pl; print(pl.__version__)"

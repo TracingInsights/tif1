@@ -28,6 +28,7 @@ import logging
 import os
 import pickle
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -853,6 +854,12 @@ def _decode_payload_rows(
         return
 
     parse_in_worker = NATIVE_TELEMETRY_DECODER_AVAILABLE
+    if parse_in_worker:
+        # The first native decode imports numpy: do it on this thread, not in
+        # a pool worker while the others wait for the import lock.
+        from .core_utils.json_utils import _native_decode_args
+
+        _native_decode_args()
 
     def _decode_chunk(part: list[tuple[Any, Any, Any]]) -> list[tuple[Any, Any, Any, Any]]:
         out: list[tuple[Any, Any, Any, Any]] = []
@@ -968,6 +975,27 @@ def _ipc_stream_reader() -> Any:
     return _IPC_STREAM_READER
 
 
+def _polars_ipc_stream_frame(body: bytes) -> Any:
+    """polars DataFrame from an IPC row's bytes past the file magic, or None.
+
+    None when this polars has no eager stream reader, it rejects the bytes or
+    finds no rows (a stream cut at a message boundary ends there without an
+    error); the caller then hands the whole row to ``pl.read_ipc``.
+    """
+    import polars as pl
+    from polars.exceptions import PolarsError
+
+    reader = _ipc_stream_reader()
+    if not reader:
+        return None
+    try:
+        pydf = reader(body, None, None, None, None, False)
+    except (TypeError, PolarsError):  # a changed private signature, another layout
+        return None
+    frame = pl.DataFrame._from_pydf(pydf)
+    return frame if frame.height else None
+
+
 def _read_polars_ipc_row(blob: bytes) -> Any:
     """polars DataFrame from one IPC file row without pyarrow (Elis E6).
 
@@ -976,43 +1004,259 @@ def _read_polars_ipc_row(blob: bytes) -> Any:
     4 MB race row took 16 ms (31 ms the first of a process). The eager
     stream reader of the extension reads the same bytes past the file magic
     into the same frame (dtypes, categories, one chunk per column) in ~9 ms
-    (15 the first). The tier's rows come from pyarrow's file writer
-    (:func:`_write_polars_ipc`), whose body is that stream; anything the
+    (15 the first). The tier's rows (:func:`_write_polars_ipc`, pyarrow's
+    file writer before) hold that stream; anything the
     stream reader rejects (another writer's layout: polars' own file writer
     lays its messages out differently; a corrupt row), anything that is not
     an IPC file, and a polars build without that reader go through
-    ``pl.read_ipc``, which decides. The reader holds the GIL while it
-    decodes, so the pooled tier read keeps ``pl.read_ipc``.
+    ``pl.read_ipc``, which decides.
+    """
+    import polars as pl
+
+    if blob[: len(_IPC_FILE_MAGIC)] == _IPC_FILE_MAGIC:
+        frame = _polars_ipc_stream_frame(blob[_IPC_FILE_HEADER_BYTES:])
+        if frame is not None:
+            return frame
+    return pl.read_ipc(blob)
+
+
+def _reader_polars_row(
+    conn: sqlite3.Connection,
+    session_key: tuple[Any, ...],
+    driver: str,
+    rowid: int,
+    nbytes: int,
+) -> tuple[Any, bytes, bytes] | None:
+    """``(laps, file header, IPC stream)`` of ``driver``'s IPC row in ``conn``'s snapshot.
+
+    The polars twin of :func:`_reader_frame_blob`: the lap spans and the blob
+    come from one read transaction, and None means the snapshot disagrees with
+    the main connection's index query. The blob is read in two parts so the
+    stream reader gets the bytes past the file magic without copying the row.
+    """
+    conn.execute("BEGIN")
+    try:
+        row = conn.execute(
+            f"SELECT rowid, length(frame), laps FROM {_POLARS_IPC_TABLE} WHERE year = ? "
+            "AND gp = ? AND session = ? AND driver = ?",
+            (*session_key, driver),
+        ).fetchone()
+        if row is None or row[0] != rowid or row[1] != nbytes:
+            return None
+        handle = conn.blobopen(_POLARS_IPC_TABLE, "frame", rowid, readonly=True)
+        try:
+            return row[2], handle.read(_IPC_FILE_HEADER_BYTES), handle.read()
+        finally:
+            handle.close()
+    finally:
+        conn.execute("COMMIT")
+
+
+def _read_polars_tier_row(
+    cache: Cache, session_key: tuple[Any, ...], row: tuple[Any, ...]
+) -> tuple[Any, ...]:
+    """``(driver, lap spans, frame, height, error)`` for one ``(driver, rowid, nbytes)``.
+
+    Runs in a worker of the pooled polars tier read (Mycenae M11): the row is
+    read on one of the cache's reader connections, or on the main connection
+    when the reader cannot see it as the index query described it.
     """
     import polars as pl
     from polars.exceptions import PolarsError
 
-    reader = _ipc_stream_reader()
-    if reader and blob[: len(_IPC_FILE_MAGIC)] == _IPC_FILE_MAGIC:
-        try:
-            pydf = reader(blob[_IPC_FILE_HEADER_BYTES:], None, None, None, None, False)
-        except (TypeError, PolarsError):  # a changed private signature, another layout
-            pass
+    driver, rowid, nbytes = row
+    parts: Any = None
+    with cache._reader_slots:
+        conn = cache._open_reader()
+        if conn is not None:
+            try:
+                parts = _reader_polars_row(conn, session_key, driver, rowid, nbytes)
+            except _FRAME_ROW_READ_ERRORS:
+                parts = None
+            finally:
+                cache._release_reader(conn)
+    try:
+        if parts is None:
+            laps_json, blob = cache._read_polars_row_locked(session_key, driver)
+            frame = _read_polars_ipc_row(bytes(blob))
         else:
-            return pl.DataFrame._from_pydf(pydf)
-    return pl.read_ipc(blob)
+            laps_json, header, body = parts
+            frame = None
+            if header[: len(_IPC_FILE_MAGIC)] == _IPC_FILE_MAGIC:
+                frame = _polars_ipc_stream_frame(body)
+            if frame is None:
+                frame = pl.read_ipc(header + body)
+        return driver, json_loads(laps_json), frame, frame.height, None
+    except (TypeError, ValueError, OSError, RuntimeError, sqlite3.Error, PolarsError) as e:
+        return driver, None, None, 0, e
+
+
+_IPC_CONTINUATION = 0xFFFFFFFF
+_IPC_SCHEMA, _IPC_DICTIONARY, _IPC_RECORD_BATCH = 1, 2, 3  # flatbuffer ``MessageHeader`` tags
+# LZ4 frame headers (64 KB linked blocks, no content size): polars' encoder adds
+# a checksum per block and one for the content, pyarrow's adds none.
+_LZ4_CHECKSUM_HEADER = b"\x04\x22\x4d\x18\x54\x40"
+_LZ4_PLAIN_HEADER = b"\x04\x22\x4d\x18\x40\x40\xc0"
+
+
+def _fb_field(data: Any, table: int, index: int) -> int:
+    """Position of field ``index`` of the flatbuffer table at ``table`` (0: absent)."""
+    vtable = table - struct.unpack_from("<i", data, table)[0]
+    slot = 4 + 2 * index
+    if slot >= struct.unpack_from("<H", data, vtable)[0]:
+        return 0
+    offset = struct.unpack_from("<H", data, vtable + slot)[0]
+    return table + offset if offset else 0
+
+
+def _fb_target(data: Any, field: int) -> int:
+    """Position the flatbuffer offset stored at ``field`` points to."""
+    return field + struct.unpack_from("<I", data, field)[0]
+
+
+def _lz4_without_checksums(buffer: bytes) -> bytes:
+    """An IPC body buffer (length prefix, LZ4 frame) without the frame's optional checksums.
+
+    Verifying them costs a warm read ~3 ms per driver row (6 -> 9 ms), for a
+    row SQLite hands back as it was stored. A frame with another header is
+    returned as it is.
+    """
+    if buffer[8:14] != _LZ4_CHECKSUM_HEADER:
+        return buffer
+    view = memoryview(buffer)
+    parts: list[Any] = [view[:8], _LZ4_PLAIN_HEADER]
+    pos = 15
+    while size := struct.unpack_from("<I", buffer, pos)[0]:
+        end = pos + 4 + (size & 0x7FFFFFFF)  # the high bit marks a stored block
+        parts.append(view[pos:end])
+        pos = end + 4
+    if not 0 <= len(buffer) - pos - 8 < 64:  # end mark, content checksum, any padding
+        raise ValueError("unexpected LZ4 frame in an Arrow IPC buffer")
+    parts.append(bytes(4))
+    return b"".join(parts)
+
+
+def _plain_lz4_body(meta: bytearray, batch: int, body: bytes) -> bytes:
+    """``body`` without LZ4 checksums; updates the buffer table of the RecordBatch in ``meta``."""
+    vector = _fb_target(meta, _fb_field(meta, batch, 2))
+    parts: list[bytes] = []
+    at = 0
+    for entry in range(vector + 4, vector + 4 + 16 * struct.unpack_from("<I", meta, vector)[0], 16):
+        offset, length = struct.unpack_from("<qq", meta, entry)
+        buffer = _lz4_without_checksums(body[offset : offset + length])
+        struct.pack_into("<qq", meta, entry, at, len(buffer))
+        padding = -len(buffer) % 64
+        parts += (buffer, bytes(padding))
+        at += len(buffer) + padding
+    return b"".join(parts)
+
+
+def _ipc_file_from_stream(stream: bytes) -> bytes:
+    """An Arrow IPC file with the messages of an IPC stream polars wrote.
+
+    A file is the magic, the stream's messages and a footer: the schema again
+    plus one ``Block`` (offset, metadata length, body length) per dictionary
+    and record batch. The footer is a flatbuffer whose offsets are relative,
+    so the stream's own schema message is embedded as it is and the footer's
+    schema field points at the ``Schema`` table inside it. The body buffers
+    lose their LZ4 checksums (:func:`_lz4_without_checksums`).
+
+    Raises:
+        ValueError: The bytes are not a complete stream of the known messages.
+    """
+    blocks: dict[int, list[bytes]] = {_IPC_DICTIONARY: [], _IPC_RECORD_BATCH: []}
+    parts: list[bytes] = [_IPC_FILE_MAGIC, b"\0\0"]
+    schema = b""
+    schema_table = version = pos = 0
+    at = _IPC_FILE_HEADER_BYTES
+    try:
+        while True:
+            marker, size = struct.unpack_from("<Ii", stream, pos)
+            if marker != _IPC_CONTINUATION or size < 0:
+                raise ValueError("not an Arrow IPC stream")
+            if size == 0:  # the end-of-stream marker
+                break
+            meta = bytearray(stream[pos + 8 : pos + 8 + size])
+            message = _fb_target(meta, 0)
+            # Message fields: version, header type, header, body length.
+            kind = meta[_fb_field(meta, message, 1)]
+            header = _fb_target(meta, _fb_field(meta, message, 2))
+            length_at = _fb_field(meta, message, 3)
+            length = struct.unpack_from("<q", meta, length_at)[0] if length_at else 0
+            body = stream[pos + 8 + size : pos + 8 + size + length]
+            if len(meta) != size or len(body) != length:
+                raise ValueError("truncated Arrow IPC stream")
+            if kind == _IPC_SCHEMA and not schema:
+                version_at = _fb_field(meta, message, 0)
+                version = struct.unpack_from("<h", meta, version_at)[0] if version_at else 0
+                schema, schema_table = bytes(meta), header
+            elif kind in blocks and schema:
+                if length:
+                    if kind == _IPC_DICTIONARY:  # its data field is a RecordBatch
+                        header = _fb_target(meta, _fb_field(meta, header, 1))
+                    body = _plain_lz4_body(meta, header, body)
+                    struct.pack_into("<q", meta, length_at, len(body))
+                blocks[kind].append(struct.pack("<qi4xq", at, 8 + size, len(body)))
+            else:
+                raise ValueError("unexpected Arrow IPC message")
+            parts += (stream[pos : pos + 8], bytes(meta), body)
+            at += 8 + size + len(body)
+            pos += 8 + size + length
+    except (IndexError, struct.error) as e:
+        raise ValueError(f"truncated Arrow IPC stream: {e}") from e
+    if not schema or pos + 8 != len(stream):
+        raise ValueError("incomplete Arrow IPC stream")
+    dictionaries, batches = blocks[_IPC_DICTIONARY], blocks[_IPC_RECORD_BATCH]
+    # Root offset (0), vtable (4), Footer table (16), the two Block vectors
+    # (their 24-byte items 8-aligned), the schema message (8-aligned).
+    batches_at = 44 + 24 * len(dictionaries)
+    schema_at = batches_at + 4 + 24 * len(batches)
+    footer = b"".join(
+        (
+            struct.pack("<I6H", 16, 12, 20, 16, 4, 8, 12),
+            struct.pack("<iIII", 12, schema_at + schema_table - 20, 36 - 24, batches_at - 28),
+            struct.pack("<h2xI", version, len(dictionaries)),
+            *dictionaries,
+            struct.pack("<4xI", len(batches)),
+            *batches,
+            schema,
+        )
+    )
+    parts += (stream[pos:], footer, struct.pack("<i", len(footer)), _IPC_FILE_MAGIC)
+    return b"".join(parts)
 
 
 def _write_polars_ipc(frame: Any) -> bytes:
     """Arrow IPC file bytes (lz4 frames) for a polars DataFrame.
 
-    pyarrow's writer/reader pair costs ~1 ms per driver blob where polars'
-    ``read_ipc`` on an in-memory buffer measured 4-60 ms per call (Thebes
-    TH8 probe: 22 blobs 18 ms via pyarrow vs 105-1284 ms via polars).
+    Mycenae M12: polars' eager stream writer (``DataFrame.write_ipc_stream``,
+    no query plan) plus the file footer (:func:`_ipc_file_from_stream`), so
+    a process whose first telemetry comes from the network does not import
+    pyarrow (and numpy) for the row it leaves behind. The bytes are an IPC
+    file every reader of the tier takes, earlier releases included.
+    pyarrow's writer stays the fallback for a stream laid out differently.
     """
     import polars as pl
-    import pyarrow as pa
-    import pyarrow.ipc as pa_ipc
 
     # Pergamon Q6: strings are stored as Arrow ``string_view`` (polars' own
     # String layout) so the read converts them zero-copy instead of
     # rebuilding views from ``large_string`` offsets (~5 ms per session).
     # Rows written with ``large_string`` read back to the same frame.
+    level = pl.CompatLevel.newest()
+    try:
+        stream = frame.write_ipc_stream(None, compression="lz4", compat_level=level)
+        return _ipc_file_from_stream(stream.getvalue())
+    except (TypeError, ValueError) as e:
+        logger.debug("polars IPC stream not usable, writing with pyarrow: %s", e)
+    return _write_polars_ipc_arrow(frame)
+
+
+def _write_polars_ipc_arrow(frame: Any) -> bytes:
+    """:func:`_write_polars_ipc` through pyarrow's file writer."""
+    import polars as pl
+    import pyarrow as pa
+    import pyarrow.ipc as pa_ipc
+
     table = frame.to_arrow(compat_level=pl.CompatLevel.newest())
     sink = pa.BufferOutputStream()
     options = pa_ipc.IpcWriteOptions(compression="lz4")
@@ -1802,6 +2046,49 @@ class SessionMemo:
         self._telemetry_failure_suppressed_drivers.clear()
 
 
+# Mycenae M17: the first batched write opens a transaction, and that transaction
+# holds SQLite's only write lock until ``cache_commit_interval`` writes or
+# close(). A notebook that stored a few files and then sat idle blocked every
+# write of the other processes on the cache for ``sqlite_timeout`` (30 s each)
+# and lost its own rows when it was killed. A daemon thread now commits this
+# many seconds after the first pending write.
+_COMMIT_DELAY_S = 0.5
+
+
+def _commit_later(cache_ref: Any) -> None:
+    """Thread body: commit the pending writes of the cache once the delay is over."""
+    time.sleep(_COMMIT_DELAY_S)
+    cache = cache_ref()
+    if cache is None:
+        return
+    with cache._sqlite_lock:
+        cache._commit_scheduled = False
+        try:
+            cache._commit_if_needed(force=True)
+        except (RuntimeError, sqlite3.Error) as e:
+            logger.debug("Delayed cache commit failed: %s", e)
+
+
+# Mycenae M17: SQLite refuses to switch a new file to WAL while another
+# connection has a write open, at once and whatever the connection's timeout.
+# Processes that created one cache together then ran uncached.
+_WAL_SWITCH_TIMEOUT_S = 2.0
+
+
+def _enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
+    """Switch ``conn``'s database to WAL, retrying for ``timeout`` seconds while it is busy."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            busy = getattr(e, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY
+            if not busy or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.005)
+
+
 class Cache:
     """Cache with SQLite backend, in-memory LRU tiers, and async support.
 
@@ -1813,6 +2100,11 @@ class Cache:
     :meth:`invalidate`; ``get``/``set``/``get_telemetry``/``set_telemetry``
     are thin wrappers over it.
     """
+
+    # A delayed-commit thread is running (guarded by ``_sqlite_lock``).
+    _commit_scheduled = False
+    # The process that opened ``conn`` (``_prefetch_pid`` is rewritten in a fork).
+    _connection_pid: int | None = None
 
     def __init__(self, cache_dir: Path | None = None):
         """Initialize cache with optional custom directory.
@@ -1921,9 +2213,10 @@ class Cache:
             # Enable WAL mode for better concurrency. Emscripten's in-memory
             # file system has no shared-memory mmap for the WAL index, so the
             # browser build keeps the rollback journal in memory instead.
-            conn.execute(
-                "PRAGMA journal_mode=MEMORY" if IS_EMSCRIPTEN else "PRAGMA journal_mode=WAL"
-            )
+            if IS_EMSCRIPTEN:
+                conn.execute("PRAGMA journal_mode=MEMORY")
+            else:
+                _enable_wal(conn, min(self._sqlite_timeout, _WAL_SWITCH_TIMEOUT_S))
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA cache_size=-64000")  # 64MB cache
             if not IS_EMSCRIPTEN and sys.maxsize > 2**32:
@@ -2039,6 +2332,7 @@ class Cache:
 
             # Only assign to self.conn after full success
             self.conn = conn
+            self._connection_pid = os.getpid()
             self._pending_writes = 0
             logger.debug(f"SQLite cache initialized at {self.db_path} with WAL mode")
         except (OSError, sqlite3.Error, TypeError, ValueError) as e:
@@ -2052,12 +2346,49 @@ class Cache:
             logger.warning(f"SQLite cache unavailable: {e}")
 
     def _commit_if_needed(self, force: bool = False) -> None:
-        """Commit batched writes periodically to reduce fsync overhead."""
+        """Commit batched writes periodically to reduce fsync overhead.
+
+        Called with ``_sqlite_lock`` held. Writes left pending are committed
+        by a thread after ``_COMMIT_DELAY_S`` (see there), except in a forked
+        child: it must not commit a transaction its parent has open.
+        """
         if self.conn is None:
             return
         if force or self._pending_writes >= self._commit_interval:
             self.conn.commit()
             self._pending_writes = 0
+        elif (
+            THREADS_AVAILABLE and not self._commit_scheduled and self._connection_pid == os.getpid()
+        ):
+            import weakref
+
+            try:
+                threading.Thread(
+                    target=_commit_later,
+                    args=(weakref.ref(self),),
+                    name="tif1-cache-commit",
+                    daemon=True,
+                ).start()
+            except RuntimeError:  # interpreter shutting down: close() commits
+                return
+            self._commit_scheduled = True
+
+    def _abandon_failed_write(self) -> None:
+        """Roll back the transaction a failed write opened, unless it holds other writes.
+
+        A write refused with "database is locked" leaves its transaction open.
+        The next read would then pin this connection to one snapshot: later
+        reads would miss the rows of other processes and every later write
+        would fail at once (``SQLITE_BUSY_SNAPSHOT``).
+        """
+        with self._sqlite_lock:
+            conn = self.conn
+            if conn is None or self._pending_writes or not conn.in_transaction:
+                return
+            try:
+                conn.rollback()
+            except sqlite3.Error as e:  # pragma: no cover - nothing left to undo
+                logger.debug("Cache rollback failed: %s", e)
 
     def flush(self) -> None:
         """Commit every pending write now (batched writes commit every ``cache_commit_interval``).
@@ -2157,6 +2488,21 @@ class Cache:
             logger.debug("Frame row of %s in %s unreadable: %s", driver, table, e)
             return None
         return row[0] if row is not None else None
+
+    def _read_polars_row_locked(self, session_key: tuple[Any, ...], driver: str) -> tuple[Any, Any]:
+        """``(laps, frame)`` of ``driver``'s IPC row read on the main connection."""
+        conn = self.conn
+        row = None
+        if conn is not None:
+            with self._sqlite_lock:
+                row = conn.execute(
+                    f"SELECT laps, frame FROM {_POLARS_IPC_TABLE} WHERE year = ? AND gp = ? "
+                    "AND session = ? AND driver = ?",
+                    (*session_key, driver),
+                ).fetchone()
+        if row is None:
+            raise ValueError("the row is gone")
+        return row
 
     def _get_from_memory(self, key: str) -> Any | None:
         """Get cache entry from in-memory LRU only (no SQLite access).
@@ -2282,6 +2628,7 @@ class Cache:
                 self._commit_if_needed()
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.debug("Missing-payload record skipped: %s", e)
+            self._abandon_failed_write()
 
     def discard_missing(self, key: str) -> None:
         """Drop a missing-verdict (the payload exists again or was invalidated)."""
@@ -2299,8 +2646,11 @@ class Cache:
         try:
             with self._sqlite_lock:
                 self.conn.execute("DELETE FROM missing_payloads WHERE key = ?", (key,))
+                self._pending_writes += 1
+                self._commit_if_needed()
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.debug("Missing-payload discard skipped: %s", e)
+            self._abandon_failed_write()
 
     def invalidate(self, scope: InvalidateScope = "all") -> None:
         """Invalidate cached data by scope.
@@ -2474,6 +2824,7 @@ class Cache:
             logger.debug("Cached: %s", key)
         except (RuntimeError, TypeError, ValueError, sqlite3.Error):
             logger.debug("Cache write skipped: %s", key)
+            self._abandon_failed_write()
 
     def _set_json(self, key: str, data: Any) -> None:
         """Set cached JSON payload (thread-safe); core of ``set``.
@@ -2890,6 +3241,7 @@ class Cache:
                 self._commit_if_needed()
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.debug("Telemetry frames write skipped: %s", e)
+            self._abandon_failed_write()
             return 0
         return written
 
@@ -3350,6 +3702,7 @@ class Cache:
                     self._commit_if_needed()
             except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
                 logger.debug("Driver frame tier write skipped: %s", e)
+                self._abandon_failed_write()
                 return frames, 0
         return leftovers, written
 
@@ -3386,12 +3739,14 @@ class Cache:
         # (it copies the buffers), but its import costs ~27 ms on a fresh
         # process: one driver's row is 13 ms instead of 34, and the 20 rows of
         # a race 42 ms instead of 49 pooled. Once pyarrow is resident (a
-        # pandas session, the tier writer) its reader is the faster one.
-        # Elis E6: the serial read (one to three drivers) is the extension's
-        # eager stream reader (``_read_polars_ipc_row``): ~9 ms for that row,
-        # no query plan. The pooled read keeps ``pl.read_ipc``: the stream
-        # reader holds the GIL while it decodes, which stalls the cursor loop
-        # feeding the pool (a race's 20 rows: 160 vs 132 ms, fresh process).
+        # pandas session) its reader is the faster one.
+        # Elis E6: polars' reader is the extension's eager stream reader
+        # (``_read_polars_ipc_row``): ~9 ms for that row, no query plan.
+        # Mycenae M11: so does the pooled read, whose workers fetch their row
+        # themselves (``_read_polars_tier_row``; a race's 20 rows: 118 -> 77
+        # ms, fresh process). With rows handed over by this thread's cursor
+        # the stream reader loses to ``pl.read_ipc`` (E6), which starts
+        # polars' async engine: 64 more threads on 32 CPUs.
         parallel = THREADS_AVAILABLE and len(wanted) >= 4 and (os.cpu_count() or 1) > 1
         use_arrow = _ipc_reader_prefers_arrow()
         if use_arrow:
@@ -3413,20 +3768,20 @@ class Cache:
                     return driver, None, None, 0, e
 
         else:
-            read_row = pl.read_ipc if parallel else _read_polars_ipc_row
 
             def _read(row: tuple[Any, ...]) -> tuple[Any, ...]:
                 driver, laps_json, blob = row
                 try:
-                    frame = read_row(bytes(blob))
+                    frame = _read_polars_ipc_row(bytes(blob))
                     return driver, json_loads(laps_json), frame, frame.height, None
                 except (TypeError, ValueError, OSError, PolarsError) as e:
                     return driver, None, None, 0, e
 
-        query = (
-            f"SELECT driver, laps, frame FROM {_POLARS_IPC_TABLE} WHERE year = ? "
-            f"AND gp = ? AND session = ? AND driver IN ({', '.join('?' for _ in wanted)})"
+        where = (
+            f"FROM {_POLARS_IPC_TABLE} WHERE year = ? AND gp = ? AND session = ? "
+            f"AND driver IN ({', '.join('?' for _ in wanted)})"
         )
+        query = f"SELECT driver, laps, frame {where}"
         params = (year, gp, session, *wanted)
         read_rows: list[tuple[Any, ...]]
         try:
@@ -3436,8 +3791,20 @@ class Cache:
                 with ThreadPoolExecutor(
                     max_workers=min(_PARALLEL_DECOMPRESS_MAX_WORKERS, len(wanted))
                 ) as pool:
-                    with self._sqlite_lock:
-                        futures = [pool.submit(_read, row) for row in conn.execute(query, params)]
+                    if use_arrow:
+                        with self._sqlite_lock:
+                            futures = [
+                                pool.submit(_read, row) for row in conn.execute(query, params)
+                            ]
+                    else:
+                        with self._sqlite_lock:
+                            stored = conn.execute(
+                                f"SELECT driver, rowid, length(frame) {where}", params
+                            ).fetchall()
+                        futures = [
+                            pool.submit(_read_polars_tier_row, self, params[:3], row)
+                            for row in stored
+                        ]
                     read_rows = [future.result() for future in futures]
             else:
                 with self._sqlite_lock:
@@ -3450,12 +3817,19 @@ class Cache:
             return results
 
         groups: dict[Any, list[tuple[Any, ...]]] = {}
+        unread: list[Any] = []
         for driver, lap_spans, table, height, error in read_rows:
             if error is not None:
-                logger.debug("Corrupt polars frame row skipped: %s: %s", driver, error)
+                if isinstance(error, sqlite3.Error):
+                    unread.append(driver)
+                    read_error = error
+                else:
+                    logger.debug("Corrupt polars frame row skipped: %s: %s", driver, error)
                 continue
             key = table.schema if use_arrow else tuple(table.schema.items())
             groups.setdefault(key, []).append((driver, lap_spans, table, height))
+        if unread:
+            logger.warning("Polars frame tier read error: %s: %s", ", ".join(unread), read_error)
         for schema_rows in groups.values():
             try:
                 tables = [table for _, _, table, _ in schema_rows]
@@ -3528,7 +3902,9 @@ class Cache:
             if driver in existing:
                 try:
                     spans, blob = existing[driver]
-                    stored = _read_polars_ipc(blob)
+                    # pyarrow only where it is resident (Mycenae M12).
+                    prefers_arrow = _ipc_reader_prefers_arrow()
+                    stored = (_read_polars_ipc if prefers_arrow else _read_polars_ipc_row)(blob)
                     offset = 0
                     for lap, n_rows in spans:
                         if int(lap) not in merged:
@@ -3562,6 +3938,7 @@ class Cache:
                     self._commit_if_needed()
             except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
                 logger.debug("Polars frame tier write skipped: %s", e)
+                self._abandon_failed_write()
                 return frames, 0
         return leftovers, written
 
@@ -3642,6 +4019,7 @@ class Cache:
                 self._commit_if_needed()
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.debug("Laps frame write skipped: %s", e)
+            self._abandon_failed_write()
             return 0
         return 1
 
@@ -3672,6 +4050,7 @@ class Cache:
             logger.debug("Telemetry cached: %s/%s/%s/%s/%s", year, gp, session, driver, lap)
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.debug("Telemetry cache write skipped: %s", e)
+            self._abandon_failed_write()
 
     def set_telemetry(
         self, year: int, gp: str, session: str, driver: str, lap: int, data: Any

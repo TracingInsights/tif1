@@ -1,0 +1,108 @@
+{
+ "lib": "polars",
+ "pairs": 8,
+ "control_src": "~/.cache/tif1-perf/mycenae/control/src",
+ "candidate_src": "~/.cache/tif1-perf/mycenae/M10/src",
+ "summary": {
+  "notebook": {
+   "import": {
+    "control_median": 12.8,
+    "candidate_median": 12.7,
+    "control_min": 12.6,
+    "candidate_min": 12.6,
+    "candidate_faster_pairs": "6/8"
+   },
+   "get_session": {
+    "control_median": 125.1,
+    "candidate_median": 124.8,
+    "control_min": 123.7,
+    "candidate_min": 123.8,
+    "candidate_faster_pairs": "4/8"
+   },
+   "load": {
+    "control_median": 9.1,
+    "candidate_median": 9.2,
+    "control_min": 9.0,
+    "candidate_min": 9.0,
+    "candidate_faster_pairs": "4/8"
+   },
+   "picks_x8": {
+    "control_median": 3.1,
+    "candidate_median": 3.1,
+    "control_min": 3.1,
+    "candidate_min": 3.1,
+    "candidate_faster_pairs": "3/8"
+   },
+   "iterlaps_tel_loop": {
+    "control_median": 146.3,
+    "candidate_median": 125.3,
+    "control_min": 139.5,
+    "candidate_min": 118.7,
+    "candidate_faster_pairs": "7/8"
+   },
+   "iloc_200": {
+    "control_median": 2.9,
+    "candidate_median": 3.0,
+    "control_min": 2.9,
+    "candidate_min": 2.9,
+    "candidate_faster_pairs": "2/8"
+   },
+   "driver_merged_x4": {
+    "control_median": 8.9,
+    "candidate_median": 8.9,
+    "control_min": 8.7,
+    "candidate_min": 8.7,
+    "candidate_faster_pairs": "5/8"
+   },
+   "telemetry_analysis_4": {
+    "control_median": 16.2,
+    "candidate_median": 16.2,
+    "control_min": 16.1,
+    "candidate_min": 15.8,
+    "candidate_faster_pairs": "3/8"
+   },
+   "fastest_lap_tel": {
+    "control_median": 1.5,
+    "candidate_median": 1.5,
+    "control_min": 1.2,
+    "candidate_min": 1.4,
+    "candidate_faster_pairs": "5/8"
+   },
+   "driver_fastest_lap_x4": {
+    "control_median": 9.5,
+    "candidate_median": 9.6,
+    "control_min": 9.3,
+    "candidate_min": 9.5,
+    "candidate_faster_pairs": "1/8"
+   },
+   "results": {
+    "control_median": 0.0,
+    "candidate_median": 0.0,
+    "control_min": 0.0,
+    "candidate_min": 0.0,
+    "candidate_faster_pairs": "0/8"
+   },
+   "weather": {
+    "control_median": 0.0,
+    "candidate_median": 0.0,
+    "control_min": 0.0,
+    "candidate_min": 0.0,
+    "candidate_faster_pairs": "0/8"
+   },
+   "in_process_total": {
+    "control_median": 341.8,
+    "candidate_median": 323.3,
+    "control_min": 328.9,
+    "candidate_min": 309.5,
+    "candidate_faster_pairs": "7/8"
+   },
+   "process_wall": {
+    "control_median": 415.1,
+    "candidate_median": 401.0,
+    "control_min": 398.3,
+    "candidate_min": 381.2,
+    "candidate_faster_pairs": "7/8"
+   }
+  }
+ }
+}

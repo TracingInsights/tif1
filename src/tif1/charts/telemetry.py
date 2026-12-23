@@ -1,19 +1,21 @@
 """Telemetry-based charts.
 
 Contains the speed-trace charts, the four-panel telemetry comparison and the
-G-G (acceleration envelope) diagram. The G-G diagram is the only chart that
-requires ``scipy`` (``ConvexHull``).
+G-G (acceleration envelope) diagram. The G-G diagram draws its convex hull with
+:func:`tif1.charts._hull.hull_edges` and imports ``scipy`` only for the point
+sets that function leaves to ``ConvexHull``.
 """
 
 from __future__ import annotations
 
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import MaxNLocator
 
-from . import _acceleration, _common
+from . import _acceleration, _common, _hull
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -246,6 +248,35 @@ def _label_actions(tel: Any) -> Any:
     return actions
 
 
+def _draw_action_bars(ax: Any, y_pos: int, actions: Any) -> None:
+    """Draw one driver's action segments as a stacked bar.
+
+    One ``barh`` call draws every segment; each segment then gets its own bar
+    container, as one call per segment gave it.
+    """
+    from matplotlib.container import BarContainer
+
+    widths = actions["DistanceDelta"].tolist()
+    if not widths:
+        return
+    lefts = list(accumulate(widths[:-1], initial=0))
+    # barh turns a width into (left + width) - left, but with the first bar's
+    # left for the whole call. Rounding every width that way keeps the rectangles.
+    widths = [(left + width) - left for left, width in zip(lefts, widths, strict=True)]
+    bars = ax.barh(
+        [y_pos] * len(widths),
+        widths,
+        left=lefts,
+        color=[_ACTION_COLORS[action] for action in actions["Action"].tolist()],
+        height=0.8,
+    )
+    ax.containers.remove(bars)
+    for patch, width in zip(bars.patches, widths, strict=True):
+        ax.add_container(
+            BarContainer([patch], datavalues=np.array([width]), orientation="horizontal")
+        )
+
+
 def plot_telemetry_comparison(
     year: int,
     event: str | int,
@@ -364,16 +395,7 @@ def plot_telemetry_comparison(
         panel.yaxis.set_major_locator(MaxNLocator(nbins="auto", prune="both"))
 
     for _driver, actions, y_pos in [(driver_1, actions_d1, 0), (driver_2, actions_d2, 1)]:
-        previous_end = 0
-        for _, action in actions.iterrows():
-            ax[3].barh(
-                [y_pos],
-                action["DistanceDelta"],
-                left=previous_end,
-                color=_ACTION_COLORS[action["Action"]],
-                height=0.8,
-            )
-            previous_end += action["DistanceDelta"]
+        _draw_action_bars(ax[3], y_pos, actions)
 
     ax[3].set_yticks([0, 1])
     ax[3].set_yticklabels([driver_1, driver_2])
@@ -423,7 +445,7 @@ def plot_gg_diagram(
     """Plot a G-G diagram (lateral vs longitudinal acceleration envelope).
 
     Scatter points are colored per driver and the performance envelope is
-    drawn with a convex hull. Requires ``scipy``.
+    drawn with a convex hull.
 
     Args:
         year: Season year (2018-current).
@@ -446,9 +468,6 @@ def plot_gg_diagram(
     Returns:
         The ``(fig, ax)`` pair.
     """
-    # Lazy: scipy.spatial costs ~0.13 s to import and only this chart needs it.
-    from scipy.spatial import ConvexHull
-
     _common.setup_theme(color_scheme)
     sess = _common.load_session(year, event, session, enable_cache=enable_cache, lib=lib)
     drivers = _common.resolve_drivers(sess, drivers, 3)
@@ -467,8 +486,13 @@ def plot_gg_diagram(
             points = np.column_stack([lat_acc, lon_acc])
             points = points[~np.isnan(points).any(axis=1)]
             if len(points) > 3:
-                hull = ConvexHull(points)
-                for simplex in hull.simplices:
+                edges = _hull.hull_edges(points)
+                if edges is None:
+                    # Lazy: scipy.spatial is ~0.13 s to import and rarely needed.
+                    from scipy.spatial import ConvexHull
+
+                    edges = ConvexHull(points).simplices
+                for simplex in edges:
                     ax.plot(
                         points[simplex, 0],
                         points[simplex, 1],
@@ -477,6 +501,11 @@ def plot_gg_diagram(
                         alpha=0.9,
                     )
             processed += 1
+        except ImportError as e:
+            if (e.name or "").partition(".")[0] != "scipy":
+                continue
+            plt.close(fig)
+            raise
         except Exception:
             continue
     if processed == 0:

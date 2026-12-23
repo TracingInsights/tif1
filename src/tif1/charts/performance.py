@@ -34,26 +34,27 @@ _BAR_FIGSIZE = (12, 8)
 _DEGRADATION_FIGSIZE = (14, 8)
 
 
-def _per_driver_fastest_telemetry(sess, driver: str) -> Any:
-    """Return the fastest lap telemetry (with distance) for one driver."""
-    lap = _common.fastest_lap(sess.laps, driver)
-    return lap.get_car_data().add_distance()
+def _driver_teams(sess) -> dict[str, str]:
+    """Return every driver's first known team name, in one pass over the laps."""
+    laps = sess.laps
+    if "Team" not in laps.columns:
+        return {}
+    known = laps["Team"].notna().to_numpy(dtype=bool)
+    drivers, teams = laps["Driver"].to_numpy()[known], laps["Team"].to_numpy()[known]
+    # reversed: the first lap of a driver is written last and wins
+    return dict(zip(reversed(drivers.tolist()), reversed(teams.tolist()), strict=True))
 
 
-def _team_color_for_driver(sess, driver: str) -> str:
-    """Resolve a driver's team color (fallback white)."""
-    team = sess.laps["Team"][sess.laps["Driver"] == driver].dropna()
-    if team.empty:
-        return "#ffffff"
+def _team_colors_for_drivers(sess, drivers: list[str]) -> list[str]:
+    """Resolve the drivers' team colors (fallback white)."""
     from tif1.plotting import get_team_color
 
-    return get_team_color(team.iloc[0], sess)
-
-
-def _driver_team(sess, driver: str) -> str:
-    """Return a driver's team name (fallback unknown)."""
-    team = sess.laps["Team"][sess.laps["Driver"] == driver].dropna()
-    return team.iloc[0] if not team.empty else "Unknown"
+    teams = _driver_teams(sess)
+    colors: dict[str, str] = {}
+    for team in (teams[driver] for driver in drivers if driver in teams):
+        if team not in colors:
+            colors[team] = get_team_color(team, sess)
+    return [colors[teams[driver]] if driver in teams else "#ffffff" for driver in drivers]
 
 
 def _add_axis_caption(ax: Any, text: str) -> Any:
@@ -132,15 +133,15 @@ def plot_downforce_levels(
     downforce_data: list[dict[str, Any]] = []
     for driver in drivers:
         try:
-            telemetry = _per_driver_fastest_telemetry(sess, driver)
+            lap = _common.fastest_lap(sess.laps, driver)
+            telemetry = lap.get_car_data().add_distance()
             max_speed = telemetry["Speed"].max()
-            lap_time = _common.fastest_lap(sess.laps, driver)["LapTime"].total_seconds()
+            lap_time = lap["LapTime"].total_seconds()
             circuit_length = telemetry["Distance"].max()
             avg_speed = (circuit_length / lap_time) * 3.6
             downforce_data.append(
                 {
                     "Driver": driver,
-                    "Team": _driver_team(sess, driver),
                     "Metric": (avg_speed / max_speed) * 100,
                     "MaxSpeed": max_speed,
                     "AvgSpeed": avg_speed,
@@ -160,7 +161,7 @@ def plot_downforce_levels(
     drivers_list = [d["Driver"] for d in downforce_data]
     metrics_diff = [d["MetricDiff"] for d in downforce_data]
     metrics_actual = [d["Metric"] for d in downforce_data]
-    colors = [_team_color_for_driver(sess, d["Driver"]) for d in downforce_data]
+    colors = _team_colors_for_drivers(sess, drivers_list)
 
     ax.barh(
         drivers_list,
@@ -273,7 +274,8 @@ def plot_throttle_distance(
     throttle_data: list[dict[str, Any]] = []
     for driver in drivers:
         try:
-            telemetry = _per_driver_fastest_telemetry(sess, driver)
+            lap = _common.fastest_lap(sess.laps, driver)
+            telemetry = lap.get_car_data().add_distance()
             telemetry["Distance_delta"] = telemetry["Distance"].diff()
             circuit_length = telemetry["Distance"].max()
             full_throttle = telemetry[telemetry["Throttle"] >= throttle_threshold]
@@ -282,7 +284,6 @@ def plot_throttle_distance(
             throttle_data.append(
                 {
                     "Driver": driver,
-                    "Team": _driver_team(sess, driver),
                     "ThrottlePercentage": round(throttle_percentage, 2),
                 }
             )
@@ -300,7 +301,7 @@ def plot_throttle_distance(
     drivers_list = [d["Driver"] for d in throttle_data]
     percentages_diff = [d["PercentageDiff"] for d in throttle_data]
     percentages_actual = [d["ThrottlePercentage"] for d in throttle_data]
-    colors = [_team_color_for_driver(sess, d["Driver"]) for d in throttle_data]
+    colors = _team_colors_for_drivers(sess, drivers_list)
 
     ax.barh(
         drivers_list,
@@ -532,30 +533,69 @@ def _speed_crossing_time(time_s: pd.Series, speed: pd.Series, threshold: float) 
     Returns ``None`` when the speed never rises from at-or-below the threshold
     to above it (mirrors the v2 ``get_speed_time`` helper).
     """
-    frame = pd.DataFrame({"t": time_s, "s": speed}).dropna()
-    if len(frame) < 2:
+    t = time_s.to_numpy(dtype=float, na_value=np.nan)
+    s = speed.to_numpy(dtype=float, na_value=np.nan)
+    known = ~(np.isnan(t) | np.isnan(s))
+    t, s = t[known], s[known]
+    if len(t) < 2:
         return None
-    below = (frame["s"].to_numpy(dtype=float) <= float(threshold)).astype(bool)
+    below = s <= float(threshold)
     crossing = below[:-1] & ~below[1:]
     if not crossing.any():
         return None
     index = int(np.argmax(crossing))
-    t0, t1 = float(frame["t"].iloc[index]), float(frame["t"].iloc[index + 1])
-    s0, s1 = float(frame["s"].iloc[index]), float(frame["s"].iloc[index + 1])
+    t0, t1 = float(t[index]), float(t[index + 1])
+    s0, s1 = float(s[index]), float(s[index + 1])
     fraction = (float(threshold) - s0) / (s1 - s0) if s1 != s0 else 0.0
     return t0 + fraction * (t1 - t0)
 
 
-def _lap1_threshold_times(sess, driver: str) -> dict[int, float] | None:
+def _lap1_telemetry(sess, drivers: list[str]) -> dict[str, Any] | None:
+    """Return the lap-1 telemetry frames of ``drivers``, read in one batch.
+
+    ``laps.get_car_data()`` decodes a driver's whole cached row (every lap of
+    the race) for the one lap this chart reads. The laps' own payloads are read
+    here instead, in one query; a lap the payload cache lacks comes from the
+    frame cache or one parallel network wave. A driver without telemetry is
+    absent. ``None`` (a session without these readers, or one listing a lap 1
+    twice) means: read each driver through ``get_car_data()``.
+    """
+    if not hasattr(sess, "_telemetry_frames_for_refs") or sess._ergast_only:
+        return None
+    listed = sess.laps.pick_lap(1)["Driver"].tolist()
+    known = set(listed)
+    if len(known) != len(listed):
+        return None
+    refs = [(driver, 1) for driver in dict.fromkeys(drivers) if driver in known]
+    frames: dict[str, Any] = {}
+    # Memoizes the cached payloads; the frames below are built from the memo.
+    sess._fetch_telemetry_batch_from_refs(
+        refs, skip_cache=sess._resolve_telemetry_ultra_cold_mode(None)
+    )
+    for driver, lap in refs:
+        if sess._get_telemetry_payload(driver, lap) is not None:
+            frame = sess._cached_payload_telemetry_df(driver, lap)
+            if frame is not None:
+                frames[driver] = frame
+    missing = [ref for ref in refs if ref[0] not in frames]
+    if missing:
+        found = sess._telemetry_frames_for_refs(missing)
+        frames.update({driver: frame for (driver, _), frame in found.items()})
+    return frames
+
+
+def _lap1_threshold_times(sess, driver: str, telemetry: Any = None) -> dict[int, float] | None:
     """Return lap-relative crossing times (s) for the 50/100/150/200 km/h marks.
 
-    Uses each driver's first lap of the session. Returns ``None`` when the
-    driver has no lap 1 or no telemetry for it.
+    Uses each driver's first lap of the session: ``telemetry`` when given, else
+    read through the laps. Returns ``None`` when the driver has no lap 1 or no
+    telemetry for it.
     """
-    laps = sess.laps.pick_drivers([driver]).pick_lap(1)
-    if laps.empty:
-        return None
-    telemetry = laps.get_car_data()
+    if telemetry is None:
+        laps = sess.laps.pick_drivers([driver]).pick_lap(1)
+        if laps.empty:
+            return None
+        telemetry = laps.get_car_data()
     if telemetry is None or telemetry.empty or "Speed" not in telemetry.columns:
         return None
 
@@ -577,6 +617,23 @@ def _lap1_threshold_times(sess, driver: str) -> dict[int, float] | None:
         if crossing is not None:
             times[threshold] = crossing
     return times
+
+
+def _measures_without_draw(fig: Any) -> bool:
+    """Whether the text extents of ``fig`` are final without drawing it.
+
+    A layout engine moves the axes during a draw, and a canvas without
+    ``get_renderer`` (pdf, svg) only has a renderer while it draws.
+    """
+    return fig.get_layout_engine() is None and hasattr(fig.canvas, "get_renderer")
+
+
+def _fit_bar_labels(ax: Any, labels: Any, *, padding: float) -> None:
+    """Fit the bar labels into the x-limit, flip those off the left edge, fit again."""
+    layout = not _measures_without_draw(ax.figure)
+    _common.fit_labels_inside_xlim(ax, labels, layout=layout)
+    _common.keep_bar_labels_inside_axes(ax, labels, padding=padding, layout=layout)
+    _common.fit_labels_inside_xlim(ax, labels, layout=layout)
 
 
 def _car_fit_threshold(ax: Any, year: int, team_codes: Any, *, zoom: float, x_offset: int) -> float:
@@ -601,7 +658,8 @@ def _car_fit_threshold(ax: Any, year: int, team_codes: Any, *, zoom: float, x_of
             continue
     if widest_px == 0:
         return 0.0
-    ax.figure.canvas.draw()
+    if not _measures_without_draw(ax.figure):
+        ax.figure.canvas.draw()
     axes_width_px = float(ax.get_window_extent().width)
     xmin, xmax = ax.get_xlim()
     points_per_unit = axes_width_px / abs(xmax - xmin) * 72.0 / float(ax.figure.dpi)
@@ -700,13 +758,22 @@ def plot_race_launch_ratings(
         drivers = _common.resolve_drivers(sess, drivers, 0)
 
     rows: list[dict[str, Any]] = []
+    lap1_telemetry = _lap1_telemetry(sess, drivers)
+    lap1 = sess.laps.pick_lap(1)
+    lap1_info: dict[Any, tuple[Any, Any]] = {}
+    teams, compounds = (
+        lap1[name].tolist() if name in lap1.columns else [None] * len(lap1)
+        for name in ("Team", "Compound")
+    )
+    for code, team, compound in zip(lap1["Driver"].tolist(), teams, compounds):
+        lap1_info.setdefault(code, (team, compound))
     for driver in drivers:
-        times = _lap1_threshold_times(sess, driver)
+        if lap1_telemetry is not None and driver not in lap1_telemetry:
+            continue
+        times = _lap1_threshold_times(sess, driver, (lap1_telemetry or {}).get(driver))
         if times is None or times.get(50) is None:
             continue
-        lap_row = sess.laps.pick_drivers([driver]).pick_lap(1).iloc[0]
-        team = lap_row.get("Team")
-        compound = lap_row.get("Compound")
+        team, compound = lap1_info.get(driver, (None, None))
         if not team:
             continue
         # Match the v2 pipeline: crossing times are rounded to 3 decimals
@@ -879,12 +946,11 @@ def plot_race_launch_ratings(
     # point so every label sits inside the full-canvas export (styles whose
     # labels already fit, e.g. the light style with negative label padding,
     # are left untouched).
-    _common.fit_labels_inside_xlim(ax, bar_labels)
+    #
     # Inside-bar labels (negative padding) on short bars would run off the
     # left edge and across the y tick labels; flip those outside the bar,
     # then re-fit in case a flipped label now reaches past the right edge.
-    _common.keep_bar_labels_inside_axes(ax, bar_labels, padding=label_padding)
-    _common.fit_labels_inside_xlim(ax, bar_labels)
+    _fit_bar_labels(ax, bar_labels, padding=label_padding)
 
     # Car images only where the bar is long enough to hold the artwork: the
     # style threshold (v2: 2.5 on the dark style) is raised to the rating

@@ -259,6 +259,11 @@ async def fetch_multiple_async(
 #: four also wins four drivers but costs a loop over the drivers ~45 ms.
 _LAZY_CACHED_LONE_WAVES = 2
 
+#: Largest batch of cached laps a polars session without numpy reads one by one
+#: as orjson lists (~20 laps cost less than the numpy import of the native
+#: decoder); a longer one takes the batch reader.
+_NUMPY_FREE_BATCH_MAX_LAPS = 24
+
 
 def _in_lap_order(
     telemetry_map: dict[tuple[str, int], Any], lap_refs: list[tuple[str, int]]
@@ -428,21 +433,12 @@ def _polars_ns_list(column: Any, *, timedelta: bool) -> list[int]:
     return [int(value) for value in ns]
 
 
-def _fastest_laps_polars(laps: Any, *, by_driver: bool, drivers: list[str] | None) -> Any:
-    """``Session._select_fastest_laps`` for a polars frame, on the columns' Python lists.
+def _fastest_rows_polars(
+    laps: Any, *, by_driver: bool, drivers: list[str] | None
+) -> tuple[list[int], dict[int, float]] | None:
+    """Row numbers of the fastest laps in order, and the valid rows' lap times in seconds.
 
-    The expression path ran ~5 query plans for a ~1,100-row table (the
-    process's first plan alone costs ~7 ms while polars starts its thread
-    pool). Same rows: laps of ``drivers`` with a time that are not deleted;
-    per driver the fastest (the first on ties), ordered by time with ties in
-    the drivers' first-appearance order; or the single fastest lap.
-    ``LapTimeSeconds`` is set from ``LapTime`` as ``_filter_valid_laptimes``
-    does. Returns None for a frame it does not handle (a non-``Duration``
-    ``LapTime``, a non-boolean ``Deleted``, a null driver code): the caller
-    keeps the expression path. Lists rather than numpy arrays (Elis E6): the
-    ~1,100 values cost ~0.3 ms in Python, the numpy import of a polars
-    process ~55 ms; the rows are gathered column by column (``Series``
-    indexing), which also skips the thread-pool start of a frame gather.
+    The selection of :func:`_fastest_laps_polars`, None for a frame it does not handle.
     """
     columns = laps.columns
     if COL_LAP_TIME not in columns or COL_DRIVER not in columns:
@@ -482,6 +478,71 @@ def _fastest_laps_polars(laps: Any, *, by_driver: bool, drivers: list[str] | Non
         for row in sorted(rows, key=seconds.__getitem__):  # stable
             best.setdefault(codes[row], row)
         picked = sorted(best.values(), key=lambda row: (seconds[row], first_seen[codes[row]]))
+    return picked, seconds
+
+
+def _fastest_rows_pandas(
+    laps: pd.DataFrame, *, by_driver: bool, drivers: list[str] | None
+) -> list[int] | None:
+    """Row numbers of the laps ``Session._select_fastest_laps`` picks from ``laps``, in order.
+
+    The same rules (a ``timedelta`` lap time, not deleted, a stable order for
+    equal times) on the three columns they read, without the wide frames.
+    None for a frame it does not handle.
+    """
+    if not laps.columns.is_unique or not {COL_LAP_TIME, COL_DRIVER}.issubset(laps.columns):
+        return None
+    lap_time = laps[COL_LAP_TIME]
+    if not pd.api.types.is_timedelta64_dtype(lap_time):
+        return None
+    valid = lap_time.notna().to_numpy()
+    not_deleted = _not_deleted_mask(laps)
+    if not_deleted is not None:
+        valid = valid & not_deleted
+    column = laps[COL_DRIVER]
+    if isinstance(column.dtype, pd.CategoricalDtype):
+        # The codes: materializing the category column costs an Arrow take.
+        categorical = cast(Any, column.array)
+        names = categorical.categories.tolist()
+        codes = [names[code] if code >= 0 else None for code in categorical.codes.tolist()]
+    else:
+        codes = column.tolist()
+    rows = np.flatnonzero(valid)
+    if drivers:
+        wanted = set(drivers)
+        rows = rows[[codes[row] in wanted for row in rows.tolist()]]
+    seconds = lap_time.dt.total_seconds().to_numpy()[rows]
+    picked: dict[Any, int] = {}
+    for row in rows[np.argsort(seconds, kind="stable")].tolist():
+        code = codes[row]
+        if not isinstance(code, str):
+            return None
+        picked.setdefault(code, row)
+        if not by_driver:
+            break
+    return list(picked.values())
+
+
+def _fastest_laps_polars(laps: Any, *, by_driver: bool, drivers: list[str] | None) -> Any:
+    """``Session._select_fastest_laps`` for a polars frame, on the columns' Python lists.
+
+    The expression path ran ~5 query plans for a ~1,100-row table (the
+    process's first plan alone costs ~7 ms while polars starts its thread
+    pool). Same rows: laps of ``drivers`` with a time that are not deleted;
+    per driver the fastest (the first on ties), ordered by time with ties in
+    the drivers' first-appearance order; or the single fastest lap.
+    ``LapTimeSeconds`` is set from ``LapTime`` as ``_filter_valid_laptimes``
+    does. Returns None for a frame it does not handle (a non-``Duration``
+    ``LapTime``, a non-boolean ``Deleted``, a null driver code): the caller
+    keeps the expression path. Lists rather than numpy arrays (Elis E6): the
+    ~1,100 values cost ~0.3 ms in Python, the numpy import of a polars
+    process ~55 ms; the rows are gathered column by column (``Series``
+    indexing), which also skips the thread-pool start of a frame gather.
+    """
+    rows = _fastest_rows_polars(laps, by_driver=by_driver, drivers=drivers)
+    if rows is None:
+        return None
+    picked, seconds = rows
     index = pl.Series(picked, dtype=pl.Int64)
     result = pl.DataFrame([column[index] for column in laps.get_columns()])
     lap_seconds = pl.Series(
@@ -1200,6 +1261,9 @@ class Session:
         self._memo.frame_adopter = self._adopt_telemetry_frame
         self._fastest_lap_tel_ref: tuple[str, int] | None = None
         self._fastest_lap_tel_df: DataFrame | None = None
+        # The last ``_assemble_telemetry_batch``: its key, the payloads the key's
+        # ids name (held so an id cannot be reused) and the assembled frame.
+        self._telemetry_batch_memo: tuple[tuple[Any, ...], list[Any], Any] | None = None
         self._race_control_messages: DataFrame | None = None
         self._weather: DataFrame | None = None
         self._car_data: LazyTelemetryDict | None = None
@@ -1510,6 +1574,22 @@ class Session:
 
         ultra_cold = self._resolve_ultra_cold_mode(None)
         use_cache = self.enable_cache and not ultra_cold and self._session_cache_available()
+        if use_cache:
+            # Mycenae M18: cached tables are read here as load() reads them; a
+            # warm load_async() then never imports the fetch pipeline.
+            missing: list[str] = []
+            for path in paths:
+                cached = self._cached_payloads_sync([path])
+                if cached is None:
+                    missing.append(path)
+                elif isinstance(cached[0], dict) and cached[0]:
+                    if path == "drivers.json" and not isinstance(cached[0].get("drivers"), list):
+                        continue  # not a driver list: leave it to the validated loader
+                    self._remember_local_payload(path, cached[0])
+            if not missing:
+                self._session_tables_prefetched = True
+                return
+            paths = missing
         requests = [(self.year, self.gp, self.session, path) for path in paths]
         try:
             try:
@@ -1929,7 +2009,8 @@ class Session:
         from .core_utils.telemetry_stream import PriorityFetchStream
 
         writes: list[tuple[Any, ...]] = []
-        use_cache, write_cache, validate = not ultra_cold, self.enable_cache, not ultra_cold
+        use_cache = self.enable_cache and not ultra_cold
+        write_cache, validate = self.enable_cache, not ultra_cold
 
         async def fetch(request: tuple[int, str, str, str]) -> dict[str, Any] | None:
             # The module-global name: tests serve it from memory. Each call is
@@ -2223,6 +2304,10 @@ class Session:
         write_cache = self.enable_cache
         validate_payload = not ultra_cold
         max_retries = 1 if (ultra_cold and config.get("ultra_cold_skip_retries", True)) else None
+        cached = self._cached_payloads_sync(paths) if use_cache else None
+        if cached is not None:  # Mycenae M18: a cached wave needs no fetch pipeline
+            self._remember_laps_wave(paths, cached, write_cache=write_cache)
+            return
         requests = [(self.year, self.gp, self.session, path) for path in paths]
         try:
             try:
@@ -4721,15 +4806,19 @@ class Session:
         session_payload = self._get_local_payload(SESSION_LAPTIMES_PATH)
         if prefer_session_payload and session_payload is None and missing_drivers:
             session_result: dict[str, Any] | None = None
+            session_results = (
+                self._cached_payloads_sync([SESSION_LAPTIMES_PATH]) if use_cache else None
+            )
             try:
                 try:
-                    session_results = await fetch_multiple_async(
-                        [(self.year, self.gp, self.session, SESSION_LAPTIMES_PATH)],
-                        use_cache=use_cache,
-                        write_cache=write_cache,
-                        validate_payload=validate_payload,
-                        max_retries=max_retries,
-                    )
+                    if session_results is None:
+                        session_results = await fetch_multiple_async(
+                            [(self.year, self.gp, self.session, SESSION_LAPTIMES_PATH)],
+                            use_cache=use_cache,
+                            write_cache=write_cache,
+                            validate_payload=validate_payload,
+                            max_retries=max_retries,
+                        )
                 except TypeError as e:
                     if "unexpected keyword argument" not in str(e):
                         raise
@@ -4780,15 +4869,23 @@ class Session:
 
         pending_results: list[dict[str, Any] | None] = []
         if pending_requests:
+            cached_pending = (
+                self._cached_payloads_sync([request[3] for request in pending_requests])
+                if use_cache
+                else None
+            )
             try:
                 try:
-                    pending_results = await fetch_multiple_async(
-                        pending_requests,
-                        use_cache=use_cache,
-                        write_cache=write_cache,
-                        validate_payload=validate_payload,
-                        max_retries=max_retries,
-                    )
+                    if cached_pending is not None:
+                        pending_results = cached_pending
+                    else:
+                        pending_results = await fetch_multiple_async(
+                            pending_requests,
+                            use_cache=use_cache,
+                            write_cache=write_cache,
+                            validate_payload=validate_payload,
+                            max_retries=max_retries,
+                        )
                 except TypeError as e:
                     # Some tests monkeypatch fetch_multiple_async with a simplified signature.
                     if "unexpected keyword argument" not in str(e):
@@ -6266,8 +6363,13 @@ class Session:
         fastest_refs: list[tuple[str, int]],
         *,
         skip_cache: bool = False,
+        numpy_free: bool = False,
     ):
-        """Build telemetry fetch plan from fastest lap references (batch-optimized cache lookups)."""
+        """Build telemetry fetch plan from fastest lap references (batch-optimized cache lookups).
+
+        ``numpy_free`` lets a polars process that has not imported numpy read a
+        small batch lap by lap, as orjson lists (``get_fastest_laps_tels``).
+        """
         cache = None
         if not skip_cache and self.enable_cache and self._session_cache_available():
             cache = get_cache()
@@ -6288,9 +6390,23 @@ class Session:
         # Batch check SQLite cache
         cached_batch = {}
         if cache is not None:
-            cached_batch = cache.get_telemetry_batch(
-                self.year, self.gp, self.session, remaining_refs
-            )
+            if (
+                numpy_free
+                and self.lib == "polars"
+                and len(remaining_refs) <= _NUMPY_FREE_BATCH_MAX_LAPS
+                and sys.modules.get("numpy") is None
+            ):
+                # The batch reader decodes into numpy arrays; a lone read is
+                # orjson lists until numpy is imported (Mycenae M15).
+                with _suspend_gc():
+                    for ref in remaining_refs:
+                        cached_batch[ref] = cache.get_telemetry(
+                            self.year, self.gp, self.session, *ref
+                        )
+            else:
+                cached_batch = cache.get_telemetry_batch(
+                    self.year, self.gp, self.session, remaining_refs
+                )
 
         for driver, lap_num in remaining_refs:
             cached_tel = cached_batch.get((driver, lap_num))
@@ -6468,7 +6584,7 @@ class Session:
                 results = _run_coroutine_sync(
                     lambda: fetch_multiple_async(
                         requests,
-                        use_cache=not ultra_cold,
+                        use_cache=self.enable_cache and not ultra_cold,
                         write_cache=False,
                         validate_payload=not ultra_cold,
                         max_retries=max_retries,
@@ -6639,6 +6755,41 @@ class Session:
             fastest_refs, skip_cache=skip_cache
         )
 
+    def _fastest_refs_from_loaded_laps(
+        self, *, by_driver: bool, drivers: list[str] | None
+    ) -> list[tuple[str, int]] | None:
+        """``(driver, lap)`` of the rows ``get_fastest_laps`` returns, from the loaded laps.
+
+        Reads the columns the selection needs instead of building the wide
+        frame. None (the callers take ``get_fastest_laps``) without loaded
+        laps, for a table the row selection does not handle, when no lap
+        qualifies and when a picked lap has no number.
+        """
+        laps: Any = self._laps
+        if laps is None or is_pandas_frame(laps) != (self.lib == "pandas"):
+            return None
+        lap_col = _get_lap_column(laps, self.lib)
+        if lap_col not in laps.columns:
+            return None
+        if self.lib == "polars":
+            picked = _fastest_rows_polars(laps, by_driver=by_driver, drivers=drivers)
+            rows = picked[0] if picked is not None else None
+        else:
+            rows = _fastest_rows_pandas(laps, by_driver=by_driver, drivers=drivers)
+        if not rows:
+            return None
+        codes: Any = laps[COL_DRIVER]
+        numbers: Any = laps[lap_col]
+        if self.lib == "pandas":
+            codes, numbers = codes.iloc, numbers.iloc
+        refs: list[tuple[str, int]] = []
+        for row in rows:
+            try:
+                refs.append((codes[row], _coerce_lap_number(numbers[row])))
+            except ValueError:
+                return None
+        return refs
+
     def _extract_fastest_ref_from_fastest_laps(self, fastest_laps) -> tuple[str, int] | None:
         """Extract the overall fastest (driver, lap) from a fastest-laps DataFrame."""
         if _is_empty_df(fastest_laps, self.lib):
@@ -6747,6 +6898,53 @@ class Session:
 
     def _assemble_telemetry_batch(self, tels: list[tuple[str, int, dict]]) -> DataFrame:
         """Assemble raw telemetry payload tuples into a single DataFrame.
+
+        The last assembled frame is kept (Mycenae M15): the same laps, from
+        the same payloads on the same session clock, are a copy of it. The
+        kept frame is never handed out, so results stay independent.
+        """
+        clocks = [self._lap_clock(driver, lap_num) for driver, lap_num, _payload in tels]
+        key = tuple(
+            (driver, lap_num, id(payload), clock)
+            for (driver, lap_num, payload), clock in zip(tels, clocks, strict=True)
+        )
+        memo = self._telemetry_batch_memo
+        if memo is not None and memo[0] == key:
+            return self._copy_telemetry_batch(memo[2])
+        frame = self._merged_telemetry_batch(tels, clocks)
+        if frame is None:
+            frame = self._assemble_telemetry_batch_generic(tels)
+        if _is_empty_df(frame, self.lib):
+            return frame
+        self._telemetry_batch_memo = (key, [payload for _d, _l, payload in tels], frame)
+        return self._copy_telemetry_batch(frame)
+
+    def _copy_telemetry_batch(self, frame: Any) -> Any:
+        """A frame of its own for the caller (polars columns are immutable: a new wrapper)."""
+        if self.lib == "polars":
+            return _polars_models().PolarsTelemetry._from_frame(frame, self, None)
+        return frame.copy()
+
+    def _merged_telemetry_batch(
+        self, tels: list[tuple[str, int, dict]], clocks: list[tuple[int, int] | None]
+    ) -> Any | None:
+        """The batch built in one typed pass, or None (the generic assembly decides)."""
+        from .core_utils import merged_telemetry
+
+        build = (
+            merged_telemetry.merged_polars_telemetry
+            if self.lib == "polars"
+            else merged_telemetry.merged_pandas_telemetry
+        )
+        try:
+            with _suspend_gc():
+                return build(tels, clocks)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as e:
+            logger.debug("Merged telemetry build failed, using the generic assembly: %s", e)
+            return None
+
+    def _assemble_telemetry_batch_generic(self, tels: list[tuple[str, int, dict]]) -> DataFrame:
+        """:meth:`_assemble_telemetry_batch` for any payload (lists, gaps, odd channels).
 
         For the pandas backend, builds one merged dict-of-lists and constructs a
         single DataFrame with a single dtype-conversion pass (much faster than
@@ -6871,20 +7069,31 @@ class Session:
                 requests, lap_info, tels = self._fetch_telemetry_batch_from_refs(
                     fastest_refs,
                     skip_cache=ultra_cold_enabled,
+                    numpy_free=True,
                 )
 
         if not requests and not lap_info and not tels:
             # Fallback path for warm sessions or when raw fetch returns no rows.
-            fastest_laps = self.get_fastest_laps(by_driver=by_driver, drivers=drivers)
-            if _is_empty_df(fastest_laps, self.lib):
-                return _create_empty_df(self.lib)
-            if by_driver and drivers is None:
-                overall_fastest_ref = self._extract_fastest_ref_from_fastest_laps(fastest_laps)
+            loaded_refs = self._fastest_refs_from_loaded_laps(by_driver=by_driver, drivers=drivers)
+            if loaded_refs is not None:
+                if by_driver and drivers is None:
+                    overall_fastest_ref = loaded_refs[0]
+                requests, lap_info, tels = self._fetch_telemetry_batch_from_refs(
+                    loaded_refs,
+                    skip_cache=ultra_cold_enabled,
+                    numpy_free=True,
+                )
+            else:
+                fastest_laps = self.get_fastest_laps(by_driver=by_driver, drivers=drivers)
+                if _is_empty_df(fastest_laps, self.lib):
+                    return _create_empty_df(self.lib)
+                if by_driver and drivers is None:
+                    overall_fastest_ref = self._extract_fastest_ref_from_fastest_laps(fastest_laps)
 
-            requests, lap_info, tels = self._fetch_telemetry_batch(
-                fastest_laps,
-                skip_cache=ultra_cold_enabled,
-            )
+                requests, lap_info, tels = self._fetch_telemetry_batch(
+                    fastest_laps,
+                    skip_cache=ultra_cold_enabled,
+                )
 
         if requests:
             try:
@@ -6977,16 +7186,27 @@ class Session:
 
         if not requests and not lap_info and not tels:
             # Fallback path for warm sessions or when raw fetch returns no rows.
-            fastest_laps = await self.get_fastest_laps_async(by_driver=by_driver, drivers=drivers)
-            if _is_empty_df(fastest_laps, self.lib):
-                return _create_empty_df(self.lib)
-            if by_driver and drivers is None:
-                overall_fastest_ref = self._extract_fastest_ref_from_fastest_laps(fastest_laps)
+            loaded_refs = self._fastest_refs_from_loaded_laps(by_driver=by_driver, drivers=drivers)
+            if loaded_refs is not None:
+                if by_driver and drivers is None:
+                    overall_fastest_ref = loaded_refs[0]
+                requests, lap_info, tels = await self._fetch_telemetry_batch_from_refs_async(
+                    loaded_refs,
+                    skip_cache=ultra_cold_enabled,
+                )
+            else:
+                fastest_laps = await self.get_fastest_laps_async(
+                    by_driver=by_driver, drivers=drivers
+                )
+                if _is_empty_df(fastest_laps, self.lib):
+                    return _create_empty_df(self.lib)
+                if by_driver and drivers is None:
+                    overall_fastest_ref = self._extract_fastest_ref_from_fastest_laps(fastest_laps)
 
-            requests, lap_info, tels = await self._fetch_telemetry_batch_async(
-                fastest_laps,
-                skip_cache=ultra_cold_enabled,
-            )
+                requests, lap_info, tels = await self._fetch_telemetry_batch_async(
+                    fastest_laps,
+                    skip_cache=ultra_cold_enabled,
+                )
 
         if requests:
             try:
@@ -7529,6 +7749,8 @@ class Session:
         if self._fastest_lap_tel_ref == fastest_lap_ref and self._fastest_lap_tel_df is not None:
             return self._fastest_lap_tel_df
 
+        if self.lib == "polars" and not ultra_cold_enabled:
+            self._memoize_lone_cached_payload(*fastest_lap_ref)
         requests, lap_info, tels = self._fetch_telemetry_batch_from_refs(
             [fastest_lap_ref],
             skip_cache=ultra_cold_enabled,
@@ -7568,7 +7790,9 @@ class Session:
             self._fastest_lap_tel_df = None
             return _create_empty_df(self.lib)
 
-        tel_df = self._assemble_telemetry_batch(tels[:1])
+        tel_df = self._lone_polars_telemetry(*tels[0]) if self.lib == "polars" else None
+        if tel_df is None:
+            tel_df = self._assemble_telemetry_batch(tels[:1])
         if _is_empty_df(tel_df, self.lib):
             self._fastest_lap_tel_ref = None
             self._fastest_lap_tel_df = None
@@ -7576,6 +7800,37 @@ class Session:
         self._fastest_lap_tel_ref = fastest_lap_ref
         self._fastest_lap_tel_df = tel_df
         return tel_df
+
+    def _lone_polars_telemetry(self, driver: str, lap_num: int, payload: dict) -> Any:
+        """One lap's frame built with its session clock (no numpy), or None.
+
+        Mycenae M18: attaching the clock to a built frame, as
+        :meth:`_assemble_telemetry_batch` does, needs numpy. Only for a fully
+        known clock: unknown lap starts, dates or times are left to that method,
+        which writes them differently.
+        """
+        clock = self._lap_clock(driver, lap_num)
+        times = payload.get("time")
+        if clock is None or clock[1] == _ss._NS_MIN or type(times) is not list:
+            return None
+        if not all(type(value) is float or type(value) is int for value in times):
+            return None
+        frame = _create_telemetry_df(payload, driver, lap_num, "polars", clock=clock)
+        return None if frame is None else self._bind_telemetry(frame, None)
+
+    def _memoize_lone_cached_payload(self, driver: str, lap_num: int) -> None:
+        """Memoize one lap's cached payload through the lone-lap decoder.
+
+        Mycenae M18: the batch read decodes natively, which imports numpy
+        (~55 ms) into a polars process for one lap; ``get_telemetry`` does not.
+        """
+        if not self.enable_cache or not self._session_cache_available():
+            return
+        if self._get_telemetry_payload(driver, lap_num) is not None:
+            return
+        payload = get_cache().get_telemetry(self.year, self.gp, self.session, driver, lap_num)
+        if isinstance(payload, dict) and _telemetry_payload_has_lists(payload):
+            self._remember_telemetry_payload(driver, lap_num, payload)
 
     def _telemetry_lap_refs(self, laps: DataFrame) -> list[tuple[str, int]]:
         """``(driver, lap_number)`` references of every lap row, in row order."""
@@ -7733,7 +7988,7 @@ class Session:
 
             results = await fetch_multiple_async(
                 requests,
-                use_cache=not ultra_cold_enabled,
+                use_cache=self.enable_cache and not ultra_cold_enabled,
                 write_cache=self.enable_cache,
                 validate_payload=not ultra_cold_enabled,
                 defer_telemetry_writes=True,
@@ -7805,9 +8060,10 @@ class Session:
         Ithome U5: the write runs in a background daemon thread so the caller
         receives its frames ~0.4-0.5 s earlier on cold loads; close() and
         invalidate() join the writer, and the atexit cache close guarantees
-        the tier is complete before process exit.
+        the tier is complete before process exit. A session with the cache off
+        writes nothing.
         """
-        if not materialized_frames:
+        if not materialized_frames or not self.enable_cache:
             return
         frames_to_write = list(materialized_frames)
         year, gp, session_name, lib = self.year, self.gp, self.session, self.lib
@@ -7917,7 +8173,7 @@ class Session:
             results = _run_coroutine_sync(
                 lambda: fetch_multiple_async(
                     [request for request, _ in pending],
-                    use_cache=not ultra_cold,
+                    use_cache=self.enable_cache and not ultra_cold,
                     write_cache=self.enable_cache,
                     validate_payload=not ultra_cold,
                     defer_telemetry_writes=True,

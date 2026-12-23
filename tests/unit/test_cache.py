@@ -107,8 +107,9 @@ class TestCache:
         assert cache.db_path.exists()
         assert cache.db_path.suffix == ".sqlite"
 
-    def test_cache_batches_commits(self, tmp_path):
+    def test_cache_batches_commits(self, tmp_path, monkeypatch):
         """Test cache writes are batched instead of committed every write."""
+        monkeypatch.setattr("tif1.cache._COMMIT_DELAY_S", 60.0)
         cache = Cache(tmp_path)
         # Pin the interval so the test checks the batching mechanism, not the
         # configured default (see config cache_commit_interval).
@@ -122,8 +123,9 @@ class TestCache:
         cache.set("key-4", {"data": 4})
         assert cache._pending_writes == 0
 
-    def test_cache_close_flushes_pending_writes(self, tmp_path):
+    def test_cache_close_flushes_pending_writes(self, tmp_path, monkeypatch):
         """Test pending writes are committed when cache closes."""
+        monkeypatch.setattr("tif1.cache._COMMIT_DELAY_S", 60.0)
         cache = Cache(tmp_path)
         cache.set("flush-key", {"value": 1})
         assert cache._pending_writes == 1

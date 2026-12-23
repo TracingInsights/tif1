@@ -27,7 +27,10 @@ from __future__ import annotations
 import datetime
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,8 @@ _time_string_matcher = re.compile(
     r"(\d{1,2}:)?(\d{1,2}:)?(\d{1,2})(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})?"
 )
 # matches [hh:][mm:]ss[.micros][Z | +-hh:mm] timestring
+# matches [+][mm:]ss.mmm: every lap time and nearly every gap
+_clock_matcher = re.compile(r"\+?(?:(\d{1,2}):)?(\d{1,2})\.(\d{3})")
 _INT_MATCHER = re.compile(r"^[+-]?\d+$")
 _ISO_DATE_MATCHER = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _FLOAT_MATCHER = re.compile(r"^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$")
@@ -107,6 +112,13 @@ def timedelta_from_ergast(t_str: Any) -> datetime.timedelta | None:
     """Create a ``datetime.timedelta`` from ``[+/-][hh:][mm:]ss[.micros]`` (None when invalid)."""
     if not isinstance(t_str, str) or not t_str:
         return None
+
+    clock = _clock_matcher.fullmatch(t_str)
+    if clock is not None:
+        minutes, seconds, millis = clock.groups()
+        minute, second = int(minutes or 0), int(seconds)
+        if minute < 60 and second < 60:
+            return datetime.timedelta(0, minute * 60 + second, int(millis) * 1000)
 
     if t_str.startswith("-"):
         sign = -1
@@ -678,7 +690,21 @@ def flatten_rows(response: list, category: Category, cast: bool = True) -> dict[
     Columns appear in first-seen order; rows lacking a column get ``NaN`` so
     pandas builds the same frame it would from a list of row dicts. The
     category's ``finalize`` step (laps: concatenate per-lap lists) runs last.
+
+    A cast response is read key by key (:func:`_flatten_by_column`), which is
+    faster; a response that route does not take is flattened by
+    :func:`_flatten_by_element`, which defines the answer.
     """
+    if cast and response:
+        try:
+            return _flatten_by_column(response, category)
+        except (_NotColumnarError, AttributeError, KeyError, TypeError):
+            pass
+    return _flatten_by_element(response, category, cast)
+
+
+def _flatten_by_element(response: list, category: Category, cast: bool) -> dict[str, list]:
+    """:func:`flatten_rows` one element at a time, for any response and category."""
     columns: dict[str, list] = {}
     for index, element in enumerate(response):
         flat = flatten_element(element, category, cast)
@@ -696,6 +722,123 @@ def flatten_rows(response: list, category: Category, cast: bool = True) -> dict[
     finalize = category.get("finalize")
     if finalize is not None:
         columns = finalize(columns)
+    return columns
+
+
+# -- column by column (Mycenae M6) ----------------------------------------------
+
+
+class _NotColumnarError(Exception):
+    """The response or category needs the element-by-element route."""
+
+
+class _CastMemo(dict[Any, Any]):
+    """Answers of a cast function by raw value (Ergast repeats most of its strings)."""
+
+    _MAX_ENTRIES = 4096
+
+    def __init__(self, cast: Callable[[Any], Any]) -> None:
+        super().__init__()
+        self._cast = cast
+
+    def __missing__(self, raw: Any) -> Any:
+        value = self._cast(raw)
+        if len(self) >= self._MAX_ENTRIES:
+            self.clear()
+        self[raw] = value
+        return value
+
+
+#: Faster equivalents of the cast functions. A memo raises ``TypeError`` for an
+#: unhashable value, which sends the response to the element-by-element route.
+_COLUMN_CASTS: dict[Any, Callable[[Any], Any]] = {
+    save_int: _CastMemo(save_int).__getitem__,
+    save_float: _CastMemo(save_float).__getitem__,
+    date_from_ergast: _CastMemo(date_from_ergast).__getitem__,
+}
+_ABSENT = object()
+#: Stands in for a block a row does not have; told from a real one by identity.
+_NO_BLOCK: dict[str, Any] = {}
+
+#: ``(first row that has the column, column name, values)``
+_Column = tuple[int, str, list]
+
+
+def _flatten_by_column(response: list, category: Category) -> dict[str, list]:
+    """:func:`flatten_rows` of a cast response, one key at a time."""
+    if category.get("finalize") is not None:
+        if category["method"] is _lap_timings_flatten_by_rename:
+            return _flatten_laps(response)
+        raise _NotColumnarError
+    found: list[_Column] = []
+    _collect_columns(response, category, found)
+    # First-seen order; the sort is stable, so one row's columns keep their order.
+    found.sort(key=lambda column: column[0])
+    columns = {name: values for _first, name, values in found}
+    if len(columns) != len(found):  # two blocks write the same column
+        raise _NotColumnarError
+    return columns
+
+
+def _collect_columns(rows: list, category: Category, found: list[_Column]) -> None:
+    """Append the columns of one category level and of the levels below it."""
+    method = category["method"]
+    if method is _flatten_inline_list_of_dicts:
+        _collect_by_row(rows, category, found)
+        return
+    if set(map(type, rows)) != {dict}:
+        raise _NotColumnarError
+    if method is _flatten_total_race_time:
+        _collect_by_row(rows, category, found)
+        return
+    if method is not _flatten_by_rename:
+        raise _NotColumnarError
+    for key, mapping in category["map"].items():
+        raw = [row.get(key, _ABSENT) for row in rows]
+        cast = _COLUMN_CASTS.get(mapping["type"], mapping["type"])
+        if _ABSENT not in raw:
+            found.append((0, mapping["name"], list(map(cast, raw))))
+            continue
+        first = next((i for i, value in enumerate(raw) if value is not _ABSENT), None)
+        if first is not None:
+            values = [_MISSING if value is _ABSENT else cast(value) for value in raw]
+            found.append((first, mapping["name"], values))
+    for subcategory in category["sub"]:
+        name = subcategory["name"]
+        blocks = [row.get(name, _NO_BLOCK) for row in rows]
+        if any(block is not _NO_BLOCK for block in blocks):
+            _collect_columns(blocks, subcategory, found)
+
+
+def _collect_by_row(rows: list, category: Category, found: list[_Column]) -> None:
+    """The columns of a level whose cells depend on each other, from its own method."""
+    columns: dict[str, _Column] = {}
+    for index, row in enumerate(rows):
+        if row is _NO_BLOCK:
+            continue
+        flat: dict[str, Any] = {}
+        category["method"](row, category, flat)
+        for name, value in flat.items():
+            if name not in columns:
+                columns[name] = (index, name, [_MISSING] * len(rows))
+            columns[name][2][index] = value
+    found.extend(columns.values())
+
+
+def _flatten_laps(laps: list) -> dict[str, list]:
+    """The laps table: one row per timing (``_merge_lists_of_lists`` over the laps)."""
+    numbers: list[int] = []
+    timings: list[dict] = []
+    for lap in laps:
+        lap_timings = lap["Timings"]
+        if type(lap) is not dict or type(lap_timings) is not list or not lap_timings:
+            raise _NotColumnarError
+        numbers += [save_int(lap["number"])] * len(lap_timings)
+        timings += lap_timings
+    columns: dict[str, list] = {"number": numbers}
+    for key, mapping in Timings["map"].items():
+        cast = _COLUMN_CASTS.get(mapping["type"], mapping["type"])
+        columns[mapping["name"]] = [cast(timing[key]) for timing in timings]
     return columns
 
 

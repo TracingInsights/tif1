@@ -93,6 +93,26 @@ def _import_niquests():
     return _niquests
 
 
+def _serialize_tls_setup(adapter: Any) -> None:
+    """Let one thread at a time apply the TLS settings of ``adapter``'s pools.
+
+    niquests configures a host's pool in the thread of its first request,
+    without a lock. When a wave's worker threads all send their first request
+    to one host, a late thread configures the pool again while the others
+    connect: niquests 3.21.6 then prints a ``SecurityWarning`` about TLS
+    settings that never changed. Under the lock the first thread configures
+    the pool and the others find it done.
+    """
+    lock = threading.Lock()
+    cert_verify = adapter.cert_verify
+
+    def _locked_cert_verify(*args: Any, **kwargs: Any) -> Any:
+        with lock:
+            return cert_verify(*args, **kwargs)
+
+    adapter.cert_verify = _locked_cert_verify
+
+
 def _create_session() -> Any:
     """Create HTTP session with optimized settings and DoH fallback.
 
@@ -191,17 +211,16 @@ def _create_session() -> Any:
             # too, so the HTTP/3 switch must be handed to it as well or the
             # ``http_disable_http3`` knob is silently lost (E7 could not
             # measure an h2-only variant for exactly this reason).
-            session.mount(
-                "https://",
-                niquests.adapters.HTTPAdapter(
-                    pool_connections=pool_connections,
-                    pool_maxsize=pool_maxsize,
-                    pool_block=False,
-                    resolver=resolver,
-                    disable_http3=disable_http3,
-                    **revocation,
-                ),
+            adapter = niquests.adapters.HTTPAdapter(
+                pool_connections=pool_connections,
+                pool_maxsize=pool_maxsize,
+                pool_block=False,
+                resolver=resolver,
+                disable_http3=disable_http3,
+                **revocation,
             )
+            _serialize_tls_setup(adapter)
+            session.mount("https://", adapter)
             # Enable connection keep-alive with timeout and max requests
             keepalive_timeout = config.get("keepalive_timeout", 120)
             keepalive_max_requests = config.get("keepalive_max_requests", 1000)

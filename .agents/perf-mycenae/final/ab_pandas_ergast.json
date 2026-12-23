@@ -1,0 +1,73 @@
+{
+ "lib": "pandas",
+ "pairs": 8,
+ "flows": {
+  "ergast": {
+   "wall": [
+    592.5,
+    579.7,
+    5
+   ],
+   "get_race_results:2": [
+    373.9,
+    387.1,
+    2
+   ],
+   "get_race_results:2 (2nd)": [
+    2.7,
+    2.1,
+    8
+   ],
+   "get_race_results:1": [
+    44.1,
+    31.8,
+    8
+   ],
+   "get_race_results:1 (2nd)": [
+    41.5,
+    27.2,
+    8
+   ],
+   "get_driver_standings:1": [
+    1.6,
+    1.4,
+    7
+   ],
+   "get_driver_standings:1 (2nd)": [
+    1.3,
+    1.1,
+    8
+   ],
+   "get_lap_times:2": [
+    7.3,
+    4.1,
+    8
+   ],
+   "get_lap_times:2 (2nd)": [
+    6.7,
+    3.5,
+    8
+   ],
+   "get_pit_stops:2": [
+    1.7,
+    1.4,
+    7
+   ],
+   "get_pit_stops:2 (2nd)": [
+    1.4,
+    1.2,
+    7
+   ],
+   "total": [
+    529.0,
+    510.0,
+    6
+   ],
+   "rss_mb": [
+    111.0,
+    110.0,
+    3
+   ]
+  }
+ }
+}

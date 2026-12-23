@@ -3098,50 +3098,83 @@ class Telemetry(pd.DataFrame):
         if getattr(targets.dt, "tz", None) is not None:
             targets = targets.dt.tz_localize(None)
         new = np.unique(targets.astype("datetime64[ns]").to_numpy().view("i8"))
-        base_all = self._clock_ns("Date")
+        # Every column is read as its stored array; the held columns are
+        # gathered once through a source-index map and the result is
+        # assembled block by block, as the ``rule`` path does. A duplicated
+        # name reads as a frame, which no reader below accepts: it raises.
+        columns = list(self.columns)
+        arrays = [
+            _column_array(self, i)
+            if self.columns.is_unique or columns.count(col) == 1
+            else self[col]
+            for i, col in enumerate(columns)
+        ]
+        base_all = _clock_ns_column(arrays[columns.index("Date")])
+        if base_all is None:
+            base_all = self._clock_ns("Date")
         positions = np.flatnonzero(base_all != _NAT_NS)
         if self.empty or not len(positions) or not len(new):
             return self._wrap(self.iloc[0:0].copy())
         positions = positions[np.argsort(base_all[positions], kind="stable")]
         base = base_all[positions]
         held = np.searchsorted(base, new, side="right") - 1
+        before = int(np.count_nonzero(held < 0))  # targets before the first sample: a prefix
+        held = np.maximum(held, 0)
         # Interpolate on offsets from the first sample: epoch nanoseconds
         # exceed float64's exact integer range (~200 ns of error otherwise).
         new_t = (new - base[0]).astype("float64")
         base_t = (base - base[0]).astype("float64")
-        out: dict[str, Any] = {}
-        for col, dtype in zip(self.columns, self.dtypes, strict=True):
+        out: list[Any] = []
+        for i, (col, dtype) in enumerate(zip(columns, self.dtypes, strict=True)):
+            values = arrays[i]
             if col == "Date":
-                out[col] = new.view("M8[ns]")
+                out.append(new.view("M8[ns]"))
             elif col in _RESAMPLE_AXIS_COLUMNS:
-                clock = self._clock_ns(col)[positions]
+                clock = _clock_ns_column(values)
+                clock = (self._clock_ns(col) if clock is None else clock)[positions]
                 valid = clock != _NAT_NS
                 if not valid.any():
-                    out[col] = np.full(len(new), _NAT_NS).view("m8[ns]")
+                    out.append(np.full(len(new), _NAT_NS).view("m8[ns]"))
                     continue
                 anchor = int(clock[valid].min())
                 offsets = np.interp(new_t, base_t[valid], (clock[valid] - anchor).astype("float64"))
-                values = np.round(offsets).astype("int64") + anchor
+                ns = np.round(offsets).astype("int64") + anchor
                 is_date = pd.api.types.is_datetime64_any_dtype(dtype)
-                out[col] = values.view("M8[ns]" if is_date else "m8[ns]")
+                out.append(ns.view("M8[ns]" if is_date else "m8[ns]"))
             elif self._is_continuous_column(col, dtype):
-                values = self._float_values(col)[positions]
-                valid = ~np.isnan(values)
+                floats = _float64_column(values)
+                floats = (self._float_values(col) if floats is None else floats)[positions]
+                valid = ~np.isnan(floats)
                 if not valid.any():
-                    out[col] = np.full(len(new), np.nan)
+                    out.append(np.full(len(new), np.nan))
                     continue
-                interpolated = np.interp(new_t, base_t[valid], values[valid])
+                interpolated = np.interp(new_t, base_t[valid], floats[valid])
                 if pd.api.types.is_integer_dtype(dtype):
-                    out[col] = pd.array(np.round(interpolated), dtype=dtype)
+                    out.append(pd.array(np.round(interpolated), dtype=dtype))
                 else:
-                    out[col] = interpolated
+                    out.append(interpolated)
+            elif isinstance(values, pd.DataFrame):
+                raise ValueError(f"Cannot resample the duplicated column {col!r}")
             else:
-                in_force = self[col].iloc[positions].reset_index(drop=True).ffill()
-                out[col] = in_force.iloc[np.maximum(held, 0)].reset_index(drop=True).bfill()
-                if (held < 0).any():
-                    first = in_force.bfill().iloc[0] if len(in_force) else None
-                    out[col] = out[col].where(held >= 0, first)
-        return self._wrap(pd.DataFrame(out, columns=self.columns))
+                source = held
+                na = _na_mask(values)
+                if na is not None and na.any():
+                    na = na[positions]
+                    mapped = _ffill_bfill_source(na, held)
+                    if mapped is not None:  # else every gathered value is NA already
+                        source = mapped
+                    if before and not na.all():
+                        source = source.copy()
+                        source[:before] = np.argmin(na)  # the column's first value
+                out.append(_take_column(values, positions[source]))
+        from .core_utils.pandas_blocks import _frame_from_columns
+
+        frame = _frame_from_columns(
+            out, columns, len(new), frame_class=Telemetry, column_index=self.columns.view()
+        )
+        # Its own index: the builder's is shared by every frame of that length.
+        frame.index = pd.RangeIndex(len(new))
+        return self._wrap(frame)
 
     def join(self, *args, **kwargs):
         return self._wrap(cast(Any, super()).join(*args, **kwargs))

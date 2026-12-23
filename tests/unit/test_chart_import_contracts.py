@@ -1,8 +1,7 @@
 """Contracts for the chart fast paths (Pergamon Q14).
 
-* ``import tif1.charts`` must not import seaborn or scipy (~0.75 s of the
-  first chart in a process); only the seaborn-backed lap-time charts and the
-  G-G diagram import them, at call time.
+* Importing every chart function must not import seaborn or scipy (~0.75 s of
+  the first chart in a process); a chart that needs one imports it at call time.
 * seaborn's named colormaps stay usable on every chart (they are registered
   on demand by :func:`tif1.charts._common.ensure_colormap`).
 * :func:`tif1.charts._common.apply_common_filters` takes the lap frame once;
@@ -32,7 +31,8 @@ def _run(code: str) -> str:
 
 def test_importing_charts_does_not_import_seaborn_or_scipy():
     out = _run(
-        "import sys, tif1.charts, tif1.plotting; "
+        "import sys, tif1.plotting; from tif1.charts import *; "
+        "assert {'tif1.charts.' + m for m in tif1.charts._EXPORTS.values()} <= set(sys.modules); "
         "print(sorted(m for m in ('seaborn', 'scipy', 'scipy.stats', 'scipy.spatial') "
         "if m in sys.modules))"
     )

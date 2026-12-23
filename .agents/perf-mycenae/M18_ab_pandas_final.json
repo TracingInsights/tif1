@@ -1,0 +1,85 @@
+{
+ "lib": "pandas",
+ "runs": 8,
+ "online": true,
+ "cells": {
+  "load/async/control": {
+   "wall": 493.5,
+   "get_session": 341.4,
+   "first": 32.3,
+   "second": 0.8,
+   "new_session": 5.0,
+   "tif1_total": 382.1,
+   "total": 420.8,
+   "net": 0.0
+  },
+  "load/async/candidate": {
+   "wall": 499.0,
+   "get_session": 362.6,
+   "first": 20.8,
+   "second": 0.8,
+   "new_session": 4.8,
+   "tif1_total": 391.0,
+   "total": 433.7,
+   "net": 0.0,
+   "won": {
+    "wall": 4,
+    "first": 8,
+    "second": 2,
+    "new_session": 7
+   }
+  },
+  "fastest/async/control": {
+   "wall": 581.4,
+   "get_session": 364.3,
+   "first": 48.7,
+   "second": 21.9,
+   "new_session": 22.1,
+   "tif1_total": 462.2,
+   "total": 499.7,
+   "net": 0.0
+  },
+  "fastest/async/candidate": {
+   "wall": 571.6,
+   "get_session": 368.1,
+   "first": 41.8,
+   "second": 22.7,
+   "new_session": 21.2,
+   "tif1_total": 460.7,
+   "total": 497.6,
+   "net": 0.0,
+   "won": {
+    "wall": 4,
+    "first": 8,
+    "second": 0,
+    "new_session": 5
+   }
+  },
+  "fastest_tel/async/control": {
+   "wall": 496.0,
+   "get_session": 347.3,
+   "first": 27.3,
+   "second": 0.1,
+   "new_session": 8.2,
+   "tif1_total": 388.1,
+   "total": 427.9,
+   "net": 0.0
+  },
+  "fastest_tel/async/candidate": {
+   "wall": 503.6,
+   "get_session": 367.3,
+   "first": 19.3,
+   "second": 0.1,
+   "new_session": 7.3,
+   "tif1_total": 397.9,
+   "total": 435.5,
+   "net": 0.0,
+   "won": {
+    "wall": 5,
+    "first": 8,
+    "second": 6,
+    "new_session": 8
+   }
+  }
+ }
+}

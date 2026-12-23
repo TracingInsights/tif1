@@ -58,9 +58,11 @@ def smooth_derivative(t_in, v_in) -> np.ndarray:
 
     # Compute interior points with the smooth low-noise method
     c = [5.0 / 32.0, 4.0 / 32.0, 1.0 / 32.0]
-    for i in range(3, t.size - 3):
+    if n > 6:
         for j in range(1, 4):
-            dvdt[i] += 2 * j * c[j - 1] * (v[i + j] - v[i - j]) / (t[i + j] - t[i - j])
+            dv = v[3 + j : n - 3 + j] - v[3 - j : n - 3 - j]
+            dt = t[3 + j : n - 3 + j] - t[3 - j : n - 3 - j]
+            dvdt[3 : n - 3] += 2 * j * c[j - 1] * dv / dt
 
     return dvdt
 
@@ -92,6 +94,34 @@ def transform_to_pipi(input_angle: float) -> tuple[float, int]:
     )
     output_angle = p1 - p2
     return output_angle, revolutions
+
+
+def _unwrap_heading(dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
+    """Return the continuous heading of the steps ``(dx, dy)``.
+
+    The same float operations as adding :func:`transform_to_pipi` of every
+    heading change, on Python floats.
+
+    Raises:
+        ValueError: A step is NaN, as :func:`transform_to_pipi` raises.
+    """
+    pi = math.pi
+    turn = 2 * pi
+    atan2 = math.atan2
+    theta = []
+    last = 0.0
+    for x, y in zip(dx.tolist(), dy.tolist(), strict=True):
+        angle = atan2(y, x) - last
+        half_turn = pi if angle > 0 else -pi if angle < 0 else 0.0
+        shifted = angle + half_turn
+        wrapped = shifted - turn * int(shifted / turn)
+        above = angle + pi
+        # A heading change of exactly -pi (plus whole turns) stays at the upper end.
+        if above - turn * int(above / turn) == 0:
+            half_turn = -pi
+        last += wrapped - half_turn
+        theta.append(last)
+    return np.array(theta)
 
 
 def remove_acceleration_outliers(acc: np.ndarray) -> np.ndarray:
@@ -131,10 +161,7 @@ def compute_accelerations(telemetry) -> tuple[np.ndarray, np.ndarray]:
     dx = smooth_derivative(telemetry["Distance"], telemetry["X"])
     dy = smooth_derivative(telemetry["Distance"], telemetry["Y"])
 
-    theta = np.zeros(dx.size)
-    theta[0] = math.atan2(dy[0], dx[0])
-    for i in range(dx.size):
-        theta[i] = theta[i - 1] + transform_to_pipi(math.atan2(dy[i], dx[i]) - theta[i - 1])[0]
+    theta = _unwrap_heading(dx, dy)
 
     kappa = smooth_derivative(telemetry["Distance"], theta)
     lat_acc = v * v * kappa / 9.81
