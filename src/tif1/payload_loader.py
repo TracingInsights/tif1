@@ -130,7 +130,10 @@ class NiquestsTransport:
                 data = None
             if isinstance(data, dict):
                 return data
+        return self.get_json_niquests(url, timeout=timeout)
 
+    def get_json_niquests(self, url: str, *, timeout: float) -> dict[str, Any]:
+        """:meth:`get_json` over the niquests session alone, never the stdlib connections."""
         from .http_session import (
             _response_reused_connection,
             _track_request,

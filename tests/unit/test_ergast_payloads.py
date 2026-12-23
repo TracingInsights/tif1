@@ -269,9 +269,9 @@ class TestStatsPayload:
         calls = len(transport.calls)
 
         def no_pool(*_a, **_k):
-            raise AssertionError("memo hits must not start a thread pool")
+            raise AssertionError("memo hits must not start threads")
 
-        monkeypatch.setattr("concurrent.futures.ThreadPoolExecutor", no_pool)
+        monkeypatch.setattr("tif1.ergast.payloads._map_in_daemon_threads", no_pool)
         assert loader.stats_payloads(refs) == [FULL, FULL]
         assert len(transport.calls) == calls
 
@@ -339,11 +339,11 @@ class TestStatsPayload:
         assert loader.stats_payload(2024, "a", "results.json") == FULL
         assert loader.jolpica_payload("x.json", lambda: FULL, ttl=100) == FULL
         assert loader.is_fresh(2024, "a", "results.json")
-        monkeypatch.setattr("concurrent.futures.ThreadPoolExecutor", no_fetch)
+        monkeypatch.setattr("tif1.ergast.payloads._map_in_daemon_threads", no_fetch)
         with cache_only():
             assert loader.stats_payload(2024, "a", "results.json") == FULL
             assert loader.jolpica_payload("x.json", no_fetch, ttl=100) == FULL
-            with pytest.raises(ErgastFetchNeeded):  # two refs to fetch: no pool either
+            with pytest.raises(ErgastFetchNeeded):  # two refs to fetch: no threads either
                 loader.stats_payloads(
                     [
                         (2024, "a", "results.json"),

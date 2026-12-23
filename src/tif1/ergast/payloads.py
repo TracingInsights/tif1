@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import math
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -453,7 +454,7 @@ class ErgastPayloadLoader:
         return None, False
 
     def stats_payloads(self, refs: list[tuple[int, str, str]]) -> list[dict | Exception | None]:
-        """Many Stats files at once (thread pool natively, sequential in Pyodide).
+        """Many Stats files at once (daemon threads natively, sequential in Pyodide).
 
         Returns one entry per ref: the payload, ``None`` when missing, or the
         exception a fetch raised (so callers can tell an outage from an absent
@@ -479,10 +480,9 @@ class ErgastPayloadLoader:
             for index in pending:
                 results[index] = self._stats_payload_or_error(refs[index])
             return results
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=min(len(pending), max_workers)) as pool:
-            fetched = list(pool.map(self._stats_payload_or_error, [refs[i] for i in pending]))
+        fetched = _map_in_daemon_threads(
+            self._stats_payload_or_error, [refs[i] for i in pending], max_workers
+        )
         for index, payload in zip(pending, fetched):
             results[index] = payload
         return results
@@ -536,6 +536,49 @@ class ErgastPayloadLoader:
         return payload
 
 
+def _map_in_daemon_threads(
+    func: Callable[[Any], Any], items: list[Any], max_workers: int
+) -> list[Any]:
+    """``[func(item) for item in items]`` on this thread and up to ``max_workers - 1`` others.
+
+    Daemon threads, not a ``ThreadPoolExecutor``: its workers are joined when
+    the interpreter exits, and the background classification fetch
+    (``Session._start_ergast_prefetch``) runs through here, so a script that
+    never reads the classification would wait for slow mirrors before it
+    ends. The first error in item order is raised once every item has run.
+    """
+    outcomes: list[Any] = [None] * len(items)
+    errors: dict[int, BaseException] = {}
+    remaining = iter(range(len(items)))
+    lock = threading.Lock()
+
+    def work() -> None:
+        while True:
+            with lock:
+                index = next(remaining, None)
+            if index is None:
+                return
+            try:
+                outcomes[index] = func(items[index])
+            except BaseException as exc:  # raised on the calling thread below
+                errors[index] = exc
+
+    threads: list[threading.Thread] = []
+    for _ in range(min(len(items), max_workers) - 1):
+        thread = threading.Thread(target=work, name="tif1-ergast-fetch", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no more threads: the running ones take the rest
+            break
+        threads.append(thread)
+    work()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[min(errors)]
+    return outcomes
+
+
 def _stdlib_get_json(transport: HttpTransport) -> Callable[..., dict[str, Any]] | None:
     """A ``get_json`` over the stdlib client for Stats files, or None (use ``transport``).
 
@@ -547,9 +590,10 @@ def _stdlib_get_json(transport: HttpTransport) -> Callable[..., dict[str, Any]] 
     :class:`NetworkError` with that status (the file refusals
     :meth:`tif1.cdn.CDNManager.try_sources_repo` walks past, as niquests
     reports them); anything else (a redirect, another status, a transport
-    error) is asked again through ``transport``. Only for the production
-    transport, while niquests has no warm session, with ``cdn_first_wave``
-    on.
+    error) is asked again through niquests, once. A file the first wave or
+    the season lookahead already requested is taken from there. Only for the
+    production transport, while niquests has no warm session, with
+    ``cdn_first_wave`` on.
     """
     from tif1.payload_loader import NiquestsTransport
 
@@ -570,11 +614,14 @@ def _stdlib_get_json(transport: HttpTransport) -> Callable[..., dict[str, Any]] 
 
     def get_json(url: str, *, timeout: float | None = None) -> dict[str, Any]:
         wait = float(timeout if timeout is not None else get_config().get("timeout", 30))
-        try:
-            status, content = client.get_with_status(url, wait)
-        except Exception as exc:  # transport error: niquests asks again below
-            logger.debug("Stdlib fetch of %s failed: %s", url, exc)
-            status, content = None, None
+        status, content = None, None
+        if first_wave.pending(url):
+            status, content = first_wave.take_status(url)
+        if status is None:
+            try:
+                status, content = client.get_with_status(url, wait)
+            except Exception as exc:  # transport error: niquests asks again below
+                logger.debug("Stdlib fetch of %s failed: %s", url, exc)
         if status == 404:
             raise DataNotFoundError(url=url)
         if status == 403:
@@ -586,7 +633,8 @@ def _stdlib_get_json(transport: HttpTransport) -> Callable[..., dict[str, Any]] 
                 data = None
             if isinstance(data, dict):
                 return data
-        return transport.get_json(url, timeout=timeout)
+        # Not ``get_json``: it would ask the same stdlib client again first.
+        return transport.get_json_niquests(url, timeout=wait)
 
     return get_json
 

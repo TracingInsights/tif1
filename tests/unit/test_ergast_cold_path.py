@@ -340,7 +340,7 @@ def stdlib_client(monkeypatch):
         fallback.append(url)
         return {"from": "niquests"}
 
-    monkeypatch.setattr(payload_loader.NiquestsTransport, "get_json", _niquests)
+    monkeypatch.setattr(payload_loader.NiquestsTransport, "get_json_niquests", _niquests)
     return answers, fallback
 
 

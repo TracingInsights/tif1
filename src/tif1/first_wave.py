@@ -68,6 +68,12 @@ logger = logging.getLogger(__name__)
 #: the request goes to niquests instead (the stdlib result is dropped).
 WAIT_LIMIT = 3.0
 
+#: Seconds past its deadline that an arrived body may still be handed over. The
+#: lookahead can fetch a round the user opens much later in the same process;
+#: an older body is dropped and requested again, so a file that changed in
+#: between is not cached for good.
+BODY_MAX_AGE = 600.0
+
 #: Requests the bridge serves before it starts the niquests warm-up (Naxos
 #: N8). More than one driver's laps of any session (a race has at most ~80),
 #: so a one-driver telemetry wave (~0.5 s cold) runs on the stdlib alone: the
@@ -153,8 +159,9 @@ def pending(url: str) -> bool:
 def take(url: str) -> bytes | None:
     """The first-wave body of ``url`` (waits for it, bounded), or None.
 
-    None when ``url`` was not part of the wave, was handed over already, or
-    did not arrive as a ``200`` with a decodable body by the wave's deadline.
+    None when ``url`` was not part of the wave, was handed over already, did
+    not arrive as a ``200`` with a decodable body by the wave's deadline, or
+    arrived more than :data:`BODY_MAX_AGE` ago.
     """
     return take_status(url)[1]
 
@@ -171,7 +178,7 @@ def take_status(url: str) -> tuple[int | None, bytes | None]:
         return None, None
     with _slots_lock:
         slot = _slots.pop(url, None)
-    if slot is None:
+    if slot is None or time.monotonic() > slot.deadline + BODY_MAX_AGE:
         return None, None
     if not slot.done.wait(max(0.0, slot.deadline - time.monotonic())):
         logger.debug("First-wave fetch of %s missed its window", url)
