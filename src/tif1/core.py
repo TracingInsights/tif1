@@ -564,16 +564,20 @@ def _fastest_rows_pandas(
     return list(picked.values())
 
 
-def _forget_first_wave_slots(urls: list[str]) -> None:
-    """Drop unread lookahead bodies of a session that was garbage collected.
+def _forget_first_wave_slots(ahead: dict[str, Any]) -> None:
+    """Drop the unread lookahead bodies in ``ahead`` (``{url: weak reference to its slot}``).
 
-    Without ``first_wave``'s lock: a collection can start inside a block that
-    holds it. ``dict.pop`` is atomic.
+    Only the slots the session started: another session of the same event may
+    have its own slot for the URL by now. Without ``first_wave``'s lock: this
+    also runs when a session is garbage collected, and a collection can start
+    inside a block that holds the lock. ``dict.pop`` is atomic.
     """
     first_wave = sys.modules.get("tif1.first_wave")
     if first_wave is not None:
-        for url in urls:
-            first_wave._slots.pop(url, None)
+        for url, slot in ahead.items():
+            held = first_wave._slots.get(url)
+            if held is not None and held is slot():
+                first_wave._slots.pop(url, None)
 
 
 def _personal_best_laps(laps: Any, lib: str) -> dict[str, int]:
@@ -1411,7 +1415,7 @@ class Session:
         self._lazy_lone_last: tuple[str, int] | None = None
         self._lazy_lone_run = 0
         self._lazy_lone_fastest: dict[str, int] | None = None
-        self._lazy_lone_ahead: list[str] = []
+        self._lazy_lone_ahead: dict[str, Any] = {}
         self._session_tables_prefetched = False
         # Session-level tables (weather.json/rcm.json) are only fetched when
         # explicitly requested (load() flags or a property access); laps-only
@@ -2171,16 +2175,17 @@ class Session:
         if started and not ahead:  # a session the script drops leaves no bodies behind
             finalizer: Any = weakref.finalize(self, _forget_first_wave_slots, ahead)
             finalizer.atexit = False
-        ahead.extend(started)
+        for url in started:
+            slot = first_wave._slots.get(url)
+            if slot is not None:
+                ahead[url] = weakref.ref(slot)
 
     def _drop_lone_lookahead(self) -> None:
         """Drop the bodies :meth:`_queue_lone_lookahead` fetched and nothing read."""
         ahead = getattr(self, "_lazy_lone_ahead", None)
         if ahead:
-            from . import first_wave
-
-            first_wave.discard(ahead)
-        self._lazy_lone_ahead = []
+            _forget_first_wave_slots(ahead)
+        self._lazy_lone_ahead = {}
 
     def _fetch_lazy_lone_lap(self, driver: str, lap_num: int) -> None:
         """Memoize one lap's frame from a single request, as its driver's wave builds it.

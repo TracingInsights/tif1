@@ -185,7 +185,7 @@ class TestLoneLapLookahead:
         assert first_wave._slots
         _fastest(session, CODES[11])
         assert not first_wave._slots
-        assert session._lazy_lone_ahead == []
+        assert session._lazy_lone_ahead == {}
 
     def test_a_missing_file_ahead_is_an_ordinary_failure(self, client, lib, caplog):
         del client.payloads[f"{CODES[4]}/{BEST}_tel.json"]
@@ -243,6 +243,28 @@ class TestLoneLapLookahead:
         del session
         gc.collect()
         assert not first_wave._slots
+
+    def test_a_dropped_session_keeps_the_bodies_of_another(self, client, lib):
+        """An older session of the event, collected late, dropped the newer one's bodies."""
+        older = _session(lib)
+        _fastest(older, CODES[0])
+        _fastest(older, CODES[1])
+        _settle()
+        first_wave.discard(list(first_wave._slots))
+        client.requested.clear()
+        newer = _session(lib)
+        _fastest(newer, CODES[0])
+        _fastest(newer, CODES[1])
+        _settle()
+        held = set(first_wave._slots)
+        assert len(held) == 2
+        del older
+        gc.collect()
+        assert set(first_wave._slots) == held
+        for code in CODES[2:4]:
+            _fastest(newer, code)
+        _settle()
+        assert set(client.laps().values()) == {1}
 
     def test_personal_best_laps_match_pick_fastest(self, client, lib):
         session = _session(lib)

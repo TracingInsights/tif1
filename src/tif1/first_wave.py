@@ -89,7 +89,7 @@ BRIDGE_WARM_AFTER = 80
 class _Slot:
     """One in-flight first-wave fetch: set ``done`` once ``body`` and ``status`` are final."""
 
-    __slots__ = ("body", "deadline", "done", "status")
+    __slots__ = ("__weakref__", "body", "deadline", "done", "status")
 
     def __init__(self, deadline: float) -> None:
         self.done = threading.Event()
