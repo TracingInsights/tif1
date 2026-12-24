@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import os
 import threading
 import time
 from typing import Any
@@ -479,6 +480,25 @@ def close_session() -> None:
                 _shared_session = None
             logger.debug("Shared HTTP session closed")
 
+
+#: The parent's sessions in a forked child: kept, because closing one would
+#: write to connections the parent still uses.
+_inherited_sessions: list[Any] = []
+
+
+def _after_fork_in_child() -> None:
+    """A forked child opens its own session (the parent's connections are not its own)."""
+    global _metrics_lock, _session_lock, _shared_session
+    _session_lock = threading.Lock()
+    _metrics_lock = threading.Lock()
+    if _shared_session is not None:
+        _inherited_sessions.append(_shared_session)
+        _shared_session = None
+    _warmups.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 # Register cleanup on module unload
 atexit.register(close_session)

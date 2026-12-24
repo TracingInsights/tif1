@@ -19,6 +19,10 @@ ERGAST_FIRST_PIT_STOPS_SEASON = 2011
 # Cache configuration
 MAX_CACHE_SIZE = 100
 
+#: Rows up to which a polars frame becomes a pandas frame on one thread:
+#: pyarrow's thread pool is no faster up to about here (Nemea NM8).
+SERIAL_TO_PANDAS_MAX_ROWS = 100_000
+
 #: Raw keys of one driver's laptime payload (TracingInsights names), in file order.
 #: An empty payload built from them runs through the lap pipeline to give a
 #: driver without laps a frame that still carries every laps column.

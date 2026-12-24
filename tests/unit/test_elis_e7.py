@@ -86,7 +86,7 @@ def test_pick_driver_slices_a_run_and_matches_boolean_take() -> None:
         _assert_same_frame(laps.pick_driver(code), laps[laps["Driver"] == code])
     assert laps._driver_run("LEC") == slice(3, 5)
     picked = laps.pick_driver("LEC")
-    assert np.shares_memory(picked["LapNumber"].to_numpy(), laps["LapNumber"].to_numpy())
+    assert not np.shares_memory(picked["LapNumber"].to_numpy(), laps["LapNumber"].to_numpy())
     # a write to the pick leaves the session table alone (copy-on-write)
     picked.loc[picked.index[0], "LapNumber"] = 99.0
     assert laps["LapNumber"].iloc[3] == 4.0

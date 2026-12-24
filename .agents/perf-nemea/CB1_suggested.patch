@@ -1,0 +1,70 @@
+--- a/src/tif1/cache.py
++++ b/src/tif1/cache.py
+@@ -1798,6 +1798,8 @@
+             for name, values in payload.items()
+         }
+         clock = None if self.lap_clock is None else self.lap_clock(driver, lap)
++        if clock is None and self.lap_clock is not None:
++            return None  # not the clock the stored rows have: the adopter must not add one
+         with _suspend_gc(promote=True):
+             frame = _create_telemetry_df(payload, driver, lap, "pandas", clock=clock)
+             if frame is None:
+--- a/src/tif1/core.py
++++ b/src/tif1/core.py
+@@ -1339,7 +1339,7 @@
+         # Frames the memo builds lazily from decoded driver rows (Pergamon Q1)
+         # get this session attached exactly like eagerly built ones.
+         self._memo.frame_adopter = self._adopt_telemetry_frame
+-        self._memo.lap_clock = self._lap_clock
++        self._memo.lap_clock = self._loaded_lap_clock
+         self._fastest_lap_tel_ref: tuple[str, int] | None = None
+         self._fastest_lap_tel_df: DataFrame | None = None
+         # The last ``_assemble_telemetry_batch``: its key, the payloads the key's
+@@ -7723,6 +7723,27 @@
+             return None
+         return int(starts[lap]), int(dates[lap])
+ 
++    def _loaded_lap_clock(self, driver: str, lap_num: int) -> tuple[int, int] | None:
++        """:meth:`_lap_clock` from the laps as they were loaded (pandas), else None.
++
++        The stored driver rows carry the clock of the loaded table, and a script may have
++        changed ``session.laps`` since. The process' lap cache holds the table as loaded
++        (copy-on-write). None without it, and the driver's row answers.
++        """
++        key = f"{self.year}_{self.gp}_{self.session}_laps"
++        laps = cast(Any, get_backend_lap_cache(self.lib).get(key))
++        columns = {"Driver", "LapNumber", "LapStartTime", "LapStartDate"}
++        if laps is None or not columns.issubset(laps.columns):
++            return None
++        rows = _models._driver_rows_mask(laps, driver) & (
++            laps["LapNumber"].to_numpy(dtype="float64", na_value=np.nan) == lap_num
++        )
++        starts = _pandas_ns_values(laps["LapStartTime"], rows, timedelta=True)
++        dates = _pandas_ns_values(laps["LapStartDate"], rows, timedelta=False)
++        if not len(starts) or starts[0] == _ss._NS_MIN:
++            return None
++        return int(starts[0]), int(dates[0])
++
+     def _attach_session_clock(self, frame: Any, driver: str | None = None) -> Any:
+         """Add ``Date`` and ``SessionTime`` (lap start plus ``Time``) to a telemetry frame.
+ 
+--- a/src/tif1/core_utils/helpers.py
++++ b/src/tif1/core_utils/helpers.py
+@@ -941,12 +941,13 @@
+         return values.astype(bool) if kind in "iu" else None
+     if name in ("nGear", "DRS"):
+         if kind in "iu":
+-            return pd.arrays.IntegerArray(
+-                values.astype("int64", copy=False), np.zeros(len(values), dtype=bool)
+-            )
++            # A copy: the payload stays in the process' cache, and an edit of the
++            # frame must not reach it (the next session's lone lap reads it).
++            return pd.arrays.IntegerArray(values.astype("int64"), np.zeros(len(values), dtype=bool))
+         return pd.array(values, dtype="Int64")
+     if name in _NUMERIC_TELEMETRY_CHANNELS:
+-        return values
++        # Float channels are stacked into one new block; a lone integer one is not.
++        return values.copy() if kind in "iu" else values
+     return None
+ 
+ 

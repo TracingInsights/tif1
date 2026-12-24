@@ -1180,7 +1180,7 @@ config.set("pool_connections", 1024)
 </ResponseField>
 
 <ResponseField name="lazy_telemetry_lookahead" type="int" default="1">
-  The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. The background requests use the free request slots of the current fetch. `-1` fetches all the drivers that are not loaded. `0` fetches each driver only when the code reads one of its laps.
+  The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. The background requests use the free request slots of the current fetch. `-1` fetches all the drivers that are not loaded. `0` fetches each driver only when the code reads one of its laps. It also turns off the one-lap fetches ahead of a loop over the drivers. The other values do not change those fetches.
 
   ```python
   config.set("lazy_telemetry_lookahead", -1)

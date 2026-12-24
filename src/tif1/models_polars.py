@@ -34,7 +34,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Self, cast
 
 import polars as pl
 
-from .core_utils.lazy_import import lazy_module
+from .core_utils.constants import SERIAL_TO_PANDAS_MAX_ROWS
+from .core_utils.lazy_import import import_promoted, lazy_module, lazy_pattern
 from .exceptions import (
     DataNotFoundError,
     DriverNotFoundError,
@@ -45,6 +46,7 @@ from .exceptions import (
 
 if TYPE_CHECKING:
     import numpy as np
+    import pandas as pd
 else:
     # numpy loads on the first rare path that needs it (multi-driver joins,
     # unsorted clocks, frames above ``_LIST_KERNEL_MAX_ROWS``);
@@ -118,7 +120,9 @@ _TELEMETRY_ERRORS = (DataNotFoundError, InvalidDataError, NetworkError, TypeErro
 
 #: Finishing statuses that count as classified finishes (``Finished``,
 #: ``+1 Lap``, ``+2 Laps`` ..., ``Lapped``); everything else is a DNF.
-_CLASSIFIED_STATUS_RE = re.compile(r"^(finished|lapped|\+\s*\d+\s*laps?)$", re.IGNORECASE)
+_CLASSIFIED_STATUS_RE = lazy_pattern(
+    r"^(finished|lapped|\+\s*\d+\s*laps?)$", globals(), "_CLASSIFIED_STATUS_RE", re.IGNORECASE
+)
 
 #: Qualifying segments are separated by a break of several minutes during
 #: which no car starts a lap; a gap between consecutive lap starts (any
@@ -132,7 +136,7 @@ _NO_UPPER_BOUND = 2**63 - 1
 #: ``NaT`` as int64 nanoseconds (``pandas.NaT.value``).
 _NAT_NS = -(2**63)
 
-_RULE_RE = re.compile(r"^\s*(\d*\.?\d*)\s*([A-Za-z]+)\s*$")
+_RULE_RE = lazy_pattern(r"^\s*(\d*\.?\d*)\s*([A-Za-z]+)\s*$", globals(), "_RULE_RE")
 #: pandas offset aliases (current lower-case and the legacy upper-case
 #: spellings ``1S``/``500L``/``1T``/``1H``) in nanoseconds per unit.
 _RULE_UNIT_NS: dict[str, int] = {
@@ -147,9 +151,11 @@ _RULE_UNIT_NS: dict[str, int] = {
     "t": 60 * _NS_PER_SECOND,
     "h": 3_600 * _NS_PER_SECOND,
 }
-_TIME_STRING_RE = re.compile(
+_TIME_STRING_RE = lazy_pattern(
     r"^\s*(?P<sign>[-+]?)\s*(?:(?P<days>\d+)\s*days?\s*,?\s*)?"
-    r"(?:(?P<h>\d+):)?(?:(?P<m>\d+):)?(?P<s>\d+(?:\.\d*)?)\s*$"
+    r"(?:(?P<h>\d+):)?(?:(?P<m>\d+):)?(?P<s>\d+(?:\.\d*)?)\s*$",
+    globals(),
+    "_TIME_STRING_RE",
 )
 
 
@@ -1054,6 +1060,20 @@ class _TIF1Frame(pl.DataFrame):
     def reverse(self) -> Self:
         return self._rewrap(super().reverse())
 
+    def to_pandas(
+        self, *, use_pyarrow_extension_array: bool = False, **kwargs: Any
+    ) -> pd.DataFrame:
+        """:meth:`polars.DataFrame.to_pandas`, on one thread for frames of ordinary size.
+
+        Handing the columns to pyarrow's thread pool costs more than converting
+        them: a repeated conversion of 1 128 laps went from 11 to 2.3 ms on a
+        busy 32-thread machine (Nemea NM8). The result is the same; pass ``use_threads`` to choose.
+        """
+        if self.height <= SERIAL_TO_PANDAS_MAX_ROWS:
+            kwargs.setdefault("use_threads", False)
+        import_promoted("pandas")
+        return super().to_pandas(use_pyarrow_extension_array=use_pyarrow_extension_array, **kwargs)
+
     def __getitem__(self, key: Any) -> Any:
         result = super().__getitem__(key)
         if isinstance(result, pl.DataFrame):
@@ -1910,6 +1930,60 @@ def _join_one_driver_laps(
     if not same.any():
         return frame
     return _filter_rows(frame, pl.Series([True]).append(same.not_()))
+
+
+def _join_stored_laps(
+    frame: pl.DataFrame,
+    spans: list[tuple[int, int]],
+    lap_start_ns: int | None,
+    *,
+    session_clock: bool,
+) -> pl.DataFrame | None:
+    """``_join_one_driver_laps`` of a stored driver row, without copying it (Nemea FL2).
+
+    ``spans`` are the ``(lap, rows)`` blocks of ``frame``. The rows to drop are
+    first rows of a block, so the answer is the blocks, some a row shorter: the
+    same rows in the same chunks as the filter gives, on the row's own memory.
+    ``session_clock`` puts ``SessionTime`` in ``Time`` (``_session_time_as_time``).
+    None for a shape the general path must answer.
+    """
+    names = frame.columns
+    clock_col = _first_present(frame, "Date", "SessionTime")
+    if (
+        len(spans) < 2
+        or clock_col is None
+        or any(name not in names for name in ("LapNumber", "SessionTime", "Time"))
+        or any(rows < 2 for _, rows in spans)
+    ):
+        return None
+    lap = frame.get_column("LapNumber")
+    clock = _series_ns(frame.get_column(clock_col))
+    if (
+        not lap.dtype.is_integer()
+        or lap.null_count()
+        or clock.null_count()
+        or not clock.is_sorted()
+    ):
+        return None
+    n = frame.height
+    starts = list(itertools.accumulate((rows for _, rows in spans), initial=0))[1:-1]
+    first = _index_series(starts)
+    last = _index_series([start - 1 for start in starts])
+    # The lap number changes at the first row of every later block and nowhere else.
+    if (lap.slice(1) != lap.slice(0, n - 1)).sum() != len(starts) or not (
+        lap[first] != lap[last]
+    ).all():
+        return None
+    repeated = (clock[first] == clock[last]).to_list()
+    if session_clock:
+        time = frame.get_column("SessionTime").cast(frame.schema["Time"], strict=False)
+        frame = _with_columns(frame, time.alias("Time"))
+    else:
+        frame = _rebase_lap_time(frame, lap_start_ns)
+    out = frame.slice(0, starts[0])
+    for start, (_, rows), drop in zip(starts, spans[1:], repeated, strict=True):
+        out.vstack(frame.slice(start + drop, rows - drop), in_place=True)
+    return out
 
 
 def _cumulative_sum(values: pl.Series) -> pl.Series:
@@ -3098,6 +3172,10 @@ class PolarsLaps(_TIF1Frame):
             ValueError: The frame holds laps of more than one driver, or the
                 laps come from ``df.f1`` on a frame without a session.
         """
+        return self._joined_telemetry()
+
+    def _joined_telemetry(self, *, session_clock: bool = False) -> PolarsTelemetry:
+        """:attr:`telemetry`, or with ``session_clock`` its ``_session_time_as_time()``."""
         self._require_session("telemetry")
         if self.height == 0 or self.session is None:
             return PolarsTelemetry._empty(self.session, None)
@@ -3108,10 +3186,20 @@ class PolarsLaps(_TIF1Frame):
         refs = self._telemetry_refs()
         cached = getattr(self, "_telemetry_cache", None)
         if cached is not None and cached[0] == refs:
-            return cached[1]
+            return cached[1]._session_time_as_time() if session_clock else cached[1]
+        stored = getattr(self.session, "_polars_driver_row", None)
+        row = stored(driver, refs) if driver is not None and callable(stored) else None
+        if row is not None:
+            start = None if session_clock else _first_lap_start_ns(self)
+            joined = _join_stored_laps(row.whole, row.spans, start, session_clock=session_clock)
+            if joined is not None:
+                tel = PolarsTelemetry._from_frame(joined, self.session, driver)
+                if not session_clock:
+                    self._telemetry_cache = (refs, tel)
+                return tel
         tel = self._concat_telemetry(self._lap_telemetry_frames(refs), driver)
         self._telemetry_cache = (refs, tel)
-        return tel
+        return tel._session_time_as_time() if session_clock else tel
 
     def get_telemetry(self, *, frequency: int | str | None = None) -> PolarsTelemetry:
         """:attr:`telemetry` with the driver-ahead channels, optionally resampled.
@@ -3358,6 +3446,52 @@ class _PolarsRow:
         return f"{type(self).__name__}(name={self.name!r}, {values})"
 
 
+# The third driver read alone makes the next lazy wave read every pending row, as
+# the third wave does (``core._LAZY_CACHED_LONE_WAVES``): a script that comes back
+# to its drivers for more laps pays one pooled read, not two lone rows before it.
+_LONE_LAPS_BEFORE_BATCH = 3
+
+
+def _holds_lone_lap(session: Any, driver: str, lap_number: int) -> bool:
+    """Whether the lap is memoized, reading a driver's first lone lap from its payload (Nemea NM5).
+
+    After a warm ``load()`` the first touch of a driver decoded its whole IPC
+    row (~57 laps of a race), so a loop over the drivers' fastest laps read
+    all 20 rows (~110 ms). One lap's cached payload is ~2.5 ms. The rule is
+    the one a lap without ``load()`` follows (Pergamon P6,
+    ``single_lap_drivers``): once per driver, a second lap reads the row.
+    False leaves the lap to the lazy waves: the driver is not pending, the
+    cache does not serve the session, an ``iterlaps()`` walk holds two or more
+    of the driver's laps (``_lazy_lone_drivers``) or no payload is cached.
+    """
+    memo = getattr(session, "_memo", None)
+    lone = getattr(memo, "single_lap_drivers", None)
+    if memo is None or lone is None:  # not a tif1 session
+        return False
+    if memo.contains("telemetry_df", (driver, lap_number)):
+        return True
+    if (
+        driver in lone
+        or driver in (getattr(session, "_lazy_lone_drivers", None) or ())
+        or (driver, lap_number) not in session._lazy_telemetry_refs.get(driver, ())
+        or not session._lazy_telemetry_from_cache()
+    ):
+        return False
+    # Nemea CB3: a script may have edited or dropped the clock columns of
+    # ``session.laps``; the stored row has the clock of the loaded table.
+    clock = session._loaded_lap_clock(driver, lap_number)
+    if clock is None or clock != session._lap_clock(driver, lap_number):
+        return False
+    lone.add(driver)
+    read_alone = len(lone) - getattr(session, "_lazy_lone_before", 0)
+    if read_alone >= _LONE_LAPS_BEFORE_BATCH:  # a loop over drivers: no more lone rows
+        session._lazy_telemetry_waves = max(session._lazy_telemetry_waves, read_alone)
+    try:
+        return session._cached_payload_telemetry_df(driver, lap_number) is not None
+    except _TELEMETRY_ERRORS:  # an unreadable payload: the driver's row answers
+        return False
+
+
 class PolarsLap(_PolarsRow):
     """One lap (a one-row :class:`PolarsLaps`) with telemetry access."""
 
@@ -3416,7 +3550,8 @@ class PolarsLap(_PolarsRow):
         session = self.session
         if not driver or lap_number is None or session is None:
             return PolarsTelemetry._empty(session, driver)
-        if walk is not None:
+        lazy = getattr(session, "_lazy_telemetry_refs", None)
+        if lazy and not _holds_lone_lap(session, driver, lap_number) and walk is not None:
             ensure_walk = getattr(session, "_ensure_lazy_telemetry_walk", None)
             if callable(ensure_walk):
                 ensure_walk(walk.refs, driver)

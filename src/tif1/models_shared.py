@@ -276,10 +276,14 @@ class LazyTelemetryDict(dict):
                 driver_laps = laps.filter(pl.col("Driver") == code)
             # fastf1's session-long ``car_data[n]``: ``Time`` is ``Date - t0_date``,
             # i.e. ``SessionTime`` (the laps' frame runs from its first lap start).
-            telemetry = driver_laps.telemetry
-            session_clock = getattr(telemetry, "_session_time_as_time", None)
-            if callable(session_clock):
-                telemetry = session_clock()
+            joined = getattr(driver_laps, "_joined_telemetry", None)
+            if callable(joined):  # polars: straight onto that clock (Nemea FL2)
+                telemetry = joined(session_clock=True)
+            else:
+                telemetry = driver_laps.telemetry
+                session_clock = getattr(telemetry, "_session_time_as_time", None)
+                if callable(session_clock):
+                    telemetry = session_clock()
             dict.__setitem__(self, number, telemetry)
         return dict.__getitem__(self, number)
 

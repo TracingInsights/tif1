@@ -60,9 +60,6 @@ _STR_DTYPE = "str"
 _OBJECT_DTYPE = np.dtype(object)
 
 
-_STR_PANDAS_DTYPE: Any = None  # pd.StringDtype("pyarrow", na_value=nan), resolved lazily
-
-
 def _pa():
     import pyarrow as pa
 
@@ -105,20 +102,12 @@ def _decode_object(cats: list[str], codes: np.ndarray) -> np.ndarray:
 
 
 def _decode_str(cats: list[str], codes: np.ndarray) -> Any:
-    """Rebuild a ``str`` extension array from codes without re-inferring from objects."""
-    global _STR_PANDAS_DTYPE
-    pa = _pa()
-    if (codes < 0).any():
-        indices = pa.array(codes, type=pa.int32(), mask=codes < 0)
-    else:
-        indices = pa.array(codes, type=pa.int32())
-    # ``take`` on the dictionary is the dictionary decode without the
-    # DictionaryArray detour (Pergamon P1: ~23 -> ~15 us per column).
-    strings = pa.array(cats, type=pa.large_string()).take(indices)
-    if _STR_PANDAS_DTYPE is None:
-        _STR_PANDAS_DTYPE = pd.StringDtype("pyarrow", na_value=np.nan)
-    string_array: Any = pd.arrays.ArrowStringArray
-    return string_array(strings, dtype=_STR_PANDAS_DTYPE)
+    """Rebuild a ``str`` extension array from codes without re-inferring from objects.
+
+    Built on pyarrow's system allocator: the default pool stalls in the kernel when
+    memory is fragmented (Nemea NF3: 54-81 against 12-19 ms for the rows of a race).
+    """
+    return _blocks._str_array(cats, codes)
 
 
 def encode_frame(frame: pd.DataFrame) -> bytes | None:
@@ -889,9 +878,20 @@ def driver_blob_laps(blob: bytes | bytearray | memoryview) -> list[int]:
 
 
 def _group_parts(
-    body: memoryview, laps: list[int], total: int, specs: list[tuple[Any, ...]]
+    body: memoryview,
+    laps: list[int],
+    total: int,
+    specs: list[tuple[Any, ...]],
+    *,
+    codes_only: bool = False,
 ) -> list[tuple[Any, ...]]:
-    """Group-level arrays (one per block spec) with their shared placements."""
+    """Group-level arrays (one per block spec) with their shared placements.
+
+    ``codes_only`` (Nemea FL1, a decode for one merged frame) leaves the object
+    and ``str`` columns as dictionary codes, for ``merged`` to build once over
+    the rows it keeps: ``("objcodes", placement, [(cats, codes) or (constant,
+    None) per column])`` and ``("strcodes", placement, None, cats, codes)``.
+    """
     frombuffer = np.frombuffer
     parts: list[tuple[Any, ...]] = []
     for spec in specs:
@@ -904,6 +904,15 @@ def _group_parts(
             parts.append(("np", _block_placement(_placement(placement)), arr.reshape(ncols, total)))
         elif kind == "obj":
             _, placement, col_specs = spec
+            if codes_only:
+                columns = [
+                    (cs[1], None)
+                    if cs[0] == "const"
+                    else (cs[1], frombuffer(body, dtype="int32", count=total, offset=cs[2]))
+                    for cs in col_specs
+                ]
+                parts.append(("objcodes", _block_placement(_placement(placement)), columns))
+                continue
             values = np.empty((len(col_specs), total), dtype=object)
             for row, col_spec in enumerate(col_specs):
                 if col_spec[0] == "const":
@@ -931,6 +940,9 @@ def _group_parts(
         elif kind == "str":
             _, placement, cats, offset, _nbytes = spec
             codes = frombuffer(body, dtype="int32", count=total, offset=offset)
+            if codes_only:
+                parts.append(("strcodes", _block_placement(placement[0]), None, cats, codes))
+                continue
             # The dictionary rides along: a merged frame that joins this
             # column with an object-typed group rebuilds it as objects.
             parts.append(
@@ -972,7 +984,8 @@ def decode_driver_merged(
     method on that source instead. Returns None when a lap is not stored in
     the blob.
     """
-    return DriverFrameSource(blob, frame_class).merged(laps, drop_repeats=drop_repeats, move=True)
+    source = DriverFrameSource(blob, frame_class, codes_only=True)
+    return source.merged(laps, drop_repeats=drop_repeats, move=True)
 
 
 _NAT_NS = np.iinfo("int64").min
@@ -1027,6 +1040,18 @@ def _repeat_constants(constants: list[Any], positions: list[int], kept: list[int
         np.asarray([constants[i] for i in positions], dtype="int64"),
         np.asarray(kept, dtype="int64"),
     )
+
+
+def _joined_str_codes(pieces: list[tuple[list[str], np.ndarray]]) -> Any:
+    """One ``str`` array of every ``(cats, codes)`` piece back to back."""
+    if len(pieces) == 1:
+        return _decode_str(*pieces[0])
+    labels: list[str] = []
+    joined: list[np.ndarray] = []
+    for cats, codes in pieces:
+        joined.append(np.where(codes < 0, codes, codes + len(labels)))
+        labels.extend(cats)
+    return _decode_str(labels, np.concatenate(joined))
 
 
 def _str_pieces(pieces: list[tuple[Any, list[tuple[int, int]]]]) -> Any:
@@ -1094,7 +1119,14 @@ class DriverFrameSource:
         "laps",
     )
 
-    def __init__(self, blob: bytes | bytearray | memoryview, frame_class: Any = None) -> None:
+    def __init__(
+        self,
+        blob: bytes | bytearray | memoryview,
+        frame_class: Any = None,
+        *,
+        codes_only: bool = False,
+    ) -> None:
+        # ``codes_only``: only ``merged`` may be called (see ``_group_parts``).
         header, body = _writable_body(blob)
         self._frame_class = frame_class
         # (columns, laps, row offsets, parts) per layout group; a lap maps to
@@ -1108,7 +1140,7 @@ class DriverFrameSource:
                 total = int(sum(lengths))
                 starts = np.zeros(len(lengths) + 1, dtype="int64")
                 np.cumsum(lengths, out=starts[1:])
-                parts = _group_parts(body, laps, total, specs)
+                parts = _group_parts(body, laps, total, specs, codes_only=codes_only)
                 groups.append((list(group_columns), laps, starts.tolist(), parts))
                 for position, lap in enumerate(laps):
                     where[lap] = (g, position)
@@ -1269,6 +1301,19 @@ class DriverFrameSource:
                         _repeat_constants(part[2], positions, kept), np.zeros(n, bool)
                     )
                     blocks.append(_extension_block_placed(ea, part[1]))
+                elif kind == "objcodes":
+                    values = np.empty((len(part[2]), n), dtype=object)
+                    for row, (cats, codes) in enumerate(part[2]):
+                        if codes is None:
+                            values[row, :] = cats  # one constant
+                        else:
+                            values[row, :] = _decode_object(
+                                cats, _gather_spans(codes, spans, move=move)
+                            )
+                    blocks.append(_numpy_block_placed(values, part[1]))
+                elif kind == "strcodes":
+                    ea = _decode_str(part[3], _gather_spans(part[4], spans, move=move))
+                    blocks.append(_extension_block_placed(ea, part[1]))
                 else:  # str
                     blocks.append(_extension_block_placed(_str_spans(part[2], spans), part[1]))
             return _frame_from_blocks(tuple(blocks), columns, n, self._frame_class)
@@ -1322,7 +1367,9 @@ class DriverFrameSource:
                 kind = part[0]
                 if kind == "np":
                     kinds.add(("np", part[2].dtype))
-                elif kind == "str":
+                elif kind == "objcodes":
+                    kinds.add(("np", _OBJECT_DTYPE))
+                elif kind in ("str", "strcodes"):
                     kinds.add(("str", None))
                 else:
                     kinds.add(("Int64", None))
@@ -1355,14 +1402,18 @@ class DriverFrameSource:
                                 mask_parts.extend(part[3][begin:stop] for begin, stop in spans)
                         ea = _int64_array(np.concatenate(data_parts), np.concatenate(mask_parts))
                     else:  # str
-                        ea = _str_pieces(
-                            [
-                                (groups[g][3][column_map[column][0]][2], spans)
-                                for (g, spans, _kept, _positions), column_map in zip(
-                                    pieces, maps, strict=True
-                                )
-                            ]
-                        )
+                        str_parts = [
+                            (groups[g][3][column_map[column][0]], spans)
+                            for (g, spans, _kept, _positions), column_map in zip(
+                                pieces, maps, strict=True
+                            )
+                        ]
+                        if str_parts[0][0][0] == "strcodes":
+                            ea = _joined_str_codes(
+                                [(part[3], _gather_spans(part[4], sp)) for part, sp in str_parts]
+                            )
+                        else:
+                            ea = _str_pieces([(part[2], spans) for part, spans in str_parts])
                     blocks.append(_extension_block_placed(ea, _block_placement(position)))
                     position += 1
                     continue
@@ -1375,7 +1426,17 @@ class DriverFrameSource:
                     for (g, spans, _kept, _positions), column_map in zip(pieces, maps, strict=True):
                         index, part_row = column_map[column]
                         part = groups[g][3][index]
-                        if part[0] == "str":  # promoted: nan for a null, as astype(object)
+                        if part[0] == "objcodes":
+                            cats, codes = part[2][part_row]
+                            if codes is None:  # one constant
+                                kept_rows = sum(stop - begin for begin, stop in spans)
+                                constant = np.empty(1, dtype=object)
+                                constant[0] = cats
+                                sources.append(np.broadcast_to(constant, kept_rows))
+                            else:
+                                sources.append(_decode_object(cats, _gather_spans(codes, spans)))
+                        elif part[0] in ("str", "strcodes"):
+                            # promoted: nan for a null, as astype(object)
                             table = np.array([*part[3], np.nan], dtype=object)
                             codes = part[4]
                             sources.extend(table[codes[begin:stop]] for begin, stop in spans)

@@ -1,0 +1,770 @@
+{
+ "fastest_loop": {
+  "control": [
+   {
+    "get_session": 119.0,
+    "load": 28.9,
+    "loop": 203.5,
+    "in_process": 358.9,
+    "mods": "polars",
+    "wall": 416.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 116.8,
+    "load": 77.0,
+    "loop": 726.9,
+    "in_process": 927.4,
+    "mods": "polars",
+    "wall": 976.8,
+    "warnings": 0
+   },
+   {
+    "get_session": 117.3,
+    "load": 91.2,
+    "loop": 750.7,
+    "in_process": 966.9,
+    "mods": "polars",
+    "wall": 1024.4,
+    "warnings": 0
+   },
+   {
+    "get_session": 128.1,
+    "load": 89.7,
+    "loop": 907.0,
+    "in_process": 1133.4,
+    "mods": "polars",
+    "wall": 1187.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 142.9,
+    "load": 80.1,
+    "loop": 777.0,
+    "in_process": 1013.0,
+    "mods": "polars",
+    "wall": 1070.9,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 139.0,
+    "load": 35.5,
+    "loop": 184.8,
+    "in_process": 367.3,
+    "mods": "polars",
+    "wall": 421.0,
+    "warnings": 0
+   },
+   {
+    "get_session": 128.5,
+    "load": 43.6,
+    "loop": 203.7,
+    "in_process": 382.4,
+    "mods": "polars",
+    "wall": 431.4,
+    "warnings": 0
+   },
+   {
+    "get_session": 114.3,
+    "load": 84.6,
+    "loop": 174.6,
+    "in_process": 381.4,
+    "mods": "polars",
+    "wall": 441.1,
+    "warnings": 0
+   },
+   {
+    "get_session": 133.6,
+    "load": 49.3,
+    "loop": 170.5,
+    "in_process": 361.2,
+    "mods": "polars",
+    "wall": 414.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 116.0,
+    "load": 104.5,
+    "loop": 202.3,
+    "in_process": 431.6,
+    "mods": "polars",
+    "wall": 490.8,
+    "warnings": 0
+   }
+  ]
+ },
+ "fastest_loop_quali": {
+  "control": [
+   {
+    "get_session": 121.2,
+    "load": 59.9,
+    "loop": 662.3,
+    "in_process": 850.8,
+    "mods": "polars",
+    "wall": 905.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 126.6,
+    "load": 42.1,
+    "loop": 568.0,
+    "in_process": 744.3,
+    "mods": "polars",
+    "wall": 805.1,
+    "warnings": 0
+   },
+   {
+    "get_session": 145.3,
+    "load": 39.1,
+    "loop": 240.6,
+    "in_process": 433.5,
+    "mods": "polars",
+    "wall": 496.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 138.4,
+    "load": 56.5,
+    "loop": 489.0,
+    "in_process": 691.8,
+    "mods": "polars",
+    "wall": 745.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 120.6,
+    "load": 192.8,
+    "loop": 358.4,
+    "in_process": 678.9,
+    "mods": "polars niquests",
+    "wall": 734.0,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 126.3,
+    "load": 94.2,
+    "loop": 204.2,
+    "in_process": 434.4,
+    "mods": "polars",
+    "wall": 491.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 126.7,
+    "load": 29.5,
+    "loop": 136.7,
+    "in_process": 300.7,
+    "mods": "polars",
+    "wall": 358.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 141.1,
+    "load": 44.2,
+    "loop": 221.3,
+    "in_process": 414.6,
+    "mods": "polars",
+    "wall": 472.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 142.9,
+    "load": 64.2,
+    "loop": 168.1,
+    "in_process": 382.9,
+    "mods": "polars",
+    "wall": 433.4,
+    "warnings": 0
+   },
+   {
+    "get_session": 126.7,
+    "load": 68.3,
+    "loop": 203.2,
+    "in_process": 405.8,
+    "mods": "polars",
+    "wall": 456.8,
+    "warnings": 0
+   }
+  ]
+ },
+ "lap1_loop": {
+  "control": [
+   {
+    "get_session": 165.3,
+    "load": 37.7,
+    "loop": 208.6,
+    "in_process": 420.8,
+    "mods": "polars",
+    "wall": 483.8,
+    "warnings": 0
+   },
+   {
+    "get_session": 127.9,
+    "load": 54.5,
+    "loop": 191.0,
+    "in_process": 381.0,
+    "mods": "polars",
+    "wall": 437.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 126.9,
+    "load": 86.8,
+    "loop": 642.5,
+    "in_process": 863.7,
+    "mods": "polars",
+    "wall": 927.3,
+    "warnings": 0
+   },
+   {
+    "get_session": 136.4,
+    "load": 75.8,
+    "loop": 488.3,
+    "in_process": 708.3,
+    "mods": "polars",
+    "wall": 762.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 142.4,
+    "load": 92.4,
+    "loop": 688.0,
+    "in_process": 930.7,
+    "mods": "polars",
+    "wall": 989.3,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 128.2,
+    "load": 29.8,
+    "loop": 171.6,
+    "in_process": 337.2,
+    "mods": "polars",
+    "wall": 393.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 141.2,
+    "load": 61.0,
+    "loop": 170.0,
+    "in_process": 380.3,
+    "mods": "polars",
+    "wall": 439.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 137.4,
+    "load": 37.6,
+    "loop": 136.2,
+    "in_process": 318.9,
+    "mods": "polars",
+    "wall": 378.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 119.5,
+    "load": 91.3,
+    "loop": 194.3,
+    "in_process": 413.1,
+    "mods": "polars",
+    "wall": 477.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 138.4,
+    "load": 47.1,
+    "loop": 182.8,
+    "in_process": 376.3,
+    "mods": "polars",
+    "wall": 429.9,
+    "warnings": 0
+   }
+  ]
+ },
+ "top2": {
+  "control": [
+   {
+    "get_session": 132.7,
+    "load": 30.8,
+    "loop": 27.8,
+    "in_process": 199.4,
+    "mods": "polars",
+    "wall": 247.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 113.8,
+    "load": 208.4,
+    "loop": 98.9,
+    "in_process": 428.7,
+    "mods": "polars",
+    "wall": 475.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 140.5,
+    "load": 55.1,
+    "loop": 94.6,
+    "in_process": 305.7,
+    "mods": "polars",
+    "wall": 393.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 144.3,
+    "load": 80.4,
+    "loop": 97.5,
+    "in_process": 330.1,
+    "mods": "polars",
+    "wall": 378.3,
+    "warnings": 0
+   },
+   {
+    "get_session": 116.6,
+    "load": 85.3,
+    "loop": 98.6,
+    "in_process": 308.0,
+    "mods": "polars",
+    "wall": 358.6,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 134.0,
+    "load": 62.3,
+    "loop": 89.7,
+    "in_process": 293.2,
+    "mods": "polars",
+    "wall": 338.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 132.9,
+    "load": 28.5,
+    "loop": 38.3,
+    "in_process": 206.4,
+    "mods": "polars",
+    "wall": 260.8,
+    "warnings": 0
+   },
+   {
+    "get_session": 131.7,
+    "load": 92.1,
+    "loop": 98.6,
+    "in_process": 331.6,
+    "mods": "polars",
+    "wall": 386.6,
+    "warnings": 0
+   },
+   {
+    "get_session": 128.4,
+    "load": 91.5,
+    "loop": 101.2,
+    "in_process": 329.2,
+    "mods": "polars",
+    "wall": 380.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 139.9,
+    "load": 48.0,
+    "loop": 34.9,
+    "in_process": 232.0,
+    "mods": "polars",
+    "wall": 284.8,
+    "warnings": 0
+   }
+  ]
+ },
+ "top3": {
+  "control": [
+   {
+    "get_session": 135.5,
+    "load": 57.4,
+    "loop": 92.0,
+    "in_process": 292.5,
+    "mods": "polars",
+    "wall": 345.3,
+    "warnings": 0
+   },
+   {
+    "get_session": 118.0,
+    "load": 61.8,
+    "loop": 111.0,
+    "in_process": 298.9,
+    "mods": "polars",
+    "wall": 353.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 128.2,
+    "load": 91.6,
+    "loop": 139.8,
+    "in_process": 367.4,
+    "mods": "polars",
+    "wall": 418.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 119.7,
+    "load": 97.9,
+    "loop": 127.9,
+    "in_process": 352.8,
+    "mods": "polars",
+    "wall": 403.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 111.3,
+    "load": 248.4,
+    "loop": 115.5,
+    "in_process": 482.5,
+    "mods": "polars niquests",
+    "wall": 542.1,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 122.8,
+    "load": 46.1,
+    "loop": 66.6,
+    "in_process": 243.4,
+    "mods": "polars",
+    "wall": 291.4,
+    "warnings": 0
+   },
+   {
+    "get_session": 131.1,
+    "load": 93.6,
+    "loop": 115.3,
+    "in_process": 348.0,
+    "mods": "polars",
+    "wall": 399.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 133.6,
+    "load": 84.7,
+    "loop": 108.8,
+    "in_process": 335.4,
+    "mods": "polars",
+    "wall": 381.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 145.4,
+    "load": 88.5,
+    "loop": 108.7,
+    "in_process": 350.4,
+    "mods": "polars",
+    "wall": 397.6,
+    "warnings": 0
+   },
+   {
+    "get_session": 120.5,
+    "load": 87.1,
+    "loop": 96.4,
+    "in_process": 311.7,
+    "mods": "polars",
+    "wall": 360.6,
+    "warnings": 0
+   }
+  ]
+ },
+ "fastest1": {
+  "control": [
+   {
+    "get_session": 155.7,
+    "load": 68.0,
+    "loop": 26.7,
+    "in_process": 257.7,
+    "mods": "polars",
+    "wall": 311.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 139.6,
+    "load": 34.9,
+    "loop": 26.3,
+    "in_process": 208.4,
+    "mods": "polars",
+    "wall": 258.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 143.6,
+    "load": 39.3,
+    "loop": 26.7,
+    "in_process": 217.2,
+    "mods": "polars",
+    "wall": 259.8,
+    "warnings": 0
+   },
+   {
+    "get_session": 149.3,
+    "load": 82.3,
+    "loop": 33.5,
+    "in_process": 273.7,
+    "mods": "polars",
+    "wall": 323.4,
+    "warnings": 0
+   },
+   {
+    "get_session": 100.7,
+    "load": 226.0,
+    "loop": 22.7,
+    "in_process": 356.1,
+    "mods": "polars niquests",
+    "wall": 411.2,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 133.0,
+    "load": 71.1,
+    "loop": 30.6,
+    "in_process": 242.3,
+    "mods": "polars",
+    "wall": 291.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 110.6,
+    "load": 41.2,
+    "loop": 26.8,
+    "in_process": 187.1,
+    "mods": "polars",
+    "wall": 236.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 108.8,
+    "load": 202.8,
+    "loop": 14.3,
+    "in_process": 334.4,
+    "mods": "polars niquests",
+    "wall": 381.9,
+    "warnings": 0
+   },
+   {
+    "get_session": 114.1,
+    "load": 50.5,
+    "loop": 13.8,
+    "in_process": 187.1,
+    "mods": "polars",
+    "wall": 244.7,
+    "warnings": 0
+   },
+   {
+    "get_session": 131.3,
+    "load": 81.5,
+    "loop": 30.9,
+    "in_process": 251.1,
+    "mods": "polars",
+    "wall": 305.2,
+    "warnings": 0
+   }
+  ]
+ },
+ "fastest4": {
+  "control": [
+   {
+    "get_session": 109.5,
+    "load": 204.0,
+    "loop": 48.7,
+    "in_process": 370.3,
+    "mods": "polars niquests",
+    "wall": 426.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 144.7,
+    "load": 69.0,
+    "loop": 101.9,
+    "in_process": 324.0,
+    "mods": "polars",
+    "wall": 372.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 122.4,
+    "load": 75.8,
+    "loop": 106.5,
+    "in_process": 312.0,
+    "mods": "polars",
+    "wall": 362.4,
+    "warnings": 0
+   },
+   {
+    "get_session": 131.2,
+    "load": 66.6,
+    "loop": 97.1,
+    "in_process": 302.6,
+    "mods": "polars",
+    "wall": 350.3,
+    "warnings": 0
+   },
+   {
+    "get_session": 130.7,
+    "load": 204.4,
+    "loop": 56.6,
+    "in_process": 400.3,
+    "mods": "polars niquests",
+    "wall": 453.9,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 130.4,
+    "load": 71.0,
+    "loop": 125.2,
+    "in_process": 334.1,
+    "mods": "polars",
+    "wall": 382.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 132.0,
+    "load": 91.7,
+    "loop": 141.3,
+    "in_process": 372.4,
+    "mods": "polars",
+    "wall": 421.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 121.9,
+    "load": 52.1,
+    "loop": 41.0,
+    "in_process": 224.8,
+    "mods": "polars",
+    "wall": 277.3,
+    "warnings": 0
+   },
+   {
+    "get_session": 127.3,
+    "load": 77.2,
+    "loop": 129.4,
+    "in_process": 342.5,
+    "mods": "polars",
+    "wall": 394.0,
+    "warnings": 0
+   },
+   {
+    "get_session": 118.8,
+    "load": 94.2,
+    "loop": 125.4,
+    "in_process": 345.6,
+    "mods": "polars",
+    "wall": 395.9,
+    "warnings": 0
+   }
+  ]
+ },
+ "laps_loop": {
+  "control": [
+   {
+    "get_session": 134.1,
+    "load": 76.6,
+    "loop": 223.6,
+    "in_process": 441.3,
+    "mods": "polars numpy",
+    "wall": 572.5,
+    "warnings": 0
+   },
+   {
+    "get_session": 130.5,
+    "load": 78.8,
+    "loop": 221.9,
+    "in_process": 438.6,
+    "mods": "polars numpy",
+    "wall": 547.2,
+    "warnings": 0
+   },
+   {
+    "get_session": 137.3,
+    "load": 63.6,
+    "loop": 216.0,
+    "in_process": 423.9,
+    "mods": "polars numpy",
+    "wall": 536.6,
+    "warnings": 0
+   },
+   {
+    "get_session": 119.9,
+    "load": 54.5,
+    "loop": 205.9,
+    "in_process": 387.9,
+    "mods": "polars numpy",
+    "wall": 506.1,
+    "warnings": 0
+   },
+   {
+    "get_session": 137.1,
+    "load": 30.8,
+    "loop": 244.4,
+    "in_process": 419.3,
+    "mods": "polars numpy",
+    "wall": 528.1,
+    "warnings": 0
+   }
+  ],
+  "candidate": [
+   {
+    "get_session": 151.5,
+    "load": 80.1,
+    "loop": 222.6,
+    "in_process": 468.7,
+    "mods": "polars numpy",
+    "wall": 591.1,
+    "warnings": 0
+   },
+   {
+    "get_session": 131.7,
+    "load": 45.1,
+    "loop": 210.9,
+    "in_process": 395.3,
+    "mods": "polars numpy",
+    "wall": 501.3,
+    "warnings": 0
+   },
+   {
+    "get_session": 132.8,
+    "load": 97.5,
+    "loop": 226.3,
+    "in_process": 463.8,
+    "mods": "polars numpy",
+    "wall": 568.3,
+    "warnings": 0
+   },
+   {
+    "get_session": 112.1,
+    "load": 77.4,
+    "loop": 228.9,
+    "in_process": 425.7,
+    "mods": "polars numpy",
+    "wall": 552.4,
+    "warnings": 0
+   },
+   {
+    "get_session": 135.5,
+    "load": 51.2,
+    "loop": 195.1,
+    "in_process": 389.6,
+    "mods": "polars numpy",
+    "wall": 499.3,
+    "warnings": 0
+   }
+  ]
+ }
+}

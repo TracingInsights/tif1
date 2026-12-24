@@ -941,12 +941,13 @@ def _typed_channel_from_array(name: str, values: np.ndarray) -> Any | None:
         return values.astype(bool) if kind in "iu" else None
     if name in ("nGear", "DRS"):
         if kind in "iu":
-            return pd.arrays.IntegerArray(
-                values.astype("int64", copy=False), np.zeros(len(values), dtype=bool)
-            )
+            # A copy: the payload stays in the process' cache, and an edit of the
+            # frame must not reach it (the next session's lone lap reads it).
+            return pd.arrays.IntegerArray(values.astype("int64"), np.zeros(len(values), dtype=bool))
         return pd.array(values, dtype="Int64")
     if name in _NUMERIC_TELEMETRY_CHANNELS:
-        return values
+        # Float channels are stacked into one new block; a lone integer one is not.
+        return values.copy() if kind in "iu" else values
     return None
 
 
@@ -1396,29 +1397,13 @@ def _without_null_categories(channel: DictionaryChannel) -> tuple[np.ndarray, li
     return remap[codes], kept
 
 
-_ARROW_STR_DTYPE: Any = None  # pd.StringDtype("pyarrow", na_value=nan), resolved lazily
-
-
-def _arrow_strings_from_codes(categories: list[str], codes: np.ndarray) -> Any:
-    """A pyarrow ``large_string`` array of ``categories[codes]`` (code -1: null)."""
-    import pyarrow as pa
-
-    missing = codes < 0
-    indices = (
-        pa.array(codes, type=pa.int32(), mask=missing)
-        if missing.any()
-        else pa.array(codes, type=pa.int32())
-    )
-    return pa.array(categories, type=pa.large_string()).take(indices)
-
-
 def _driver_ahead_from_codes(channel: DictionaryChannel) -> Any:
     """The pandas ``DriverAhead`` column of a dictionary-encoded channel.
 
     Identical to ``pd.Series(_without_null_tokens(channel.tolist())).array``:
     the ``str`` (pyarrow) array with NaN for missing samples, or the object
     array of None that pandas infers when no sample has a driver ahead, built
-    with one ``take`` instead of ~770 ``str`` objects and pandas' inference.
+    from the codes instead of ~770 ``str`` objects and pandas' inference.
     """
     codes, categories = _without_null_categories(channel)
     if not categories:
@@ -1428,11 +1413,7 @@ def _driver_ahead_from_codes(channel: DictionaryChannel) -> Any:
 
 def _arrow_string_column(categories: list[str], codes: np.ndarray) -> Any:
     """pandas' default ``str`` array (pyarrow, NaN missing) of ``categories[codes]``."""
-    global _ARROW_STR_DTYPE
-    if _ARROW_STR_DTYPE is None:
-        _ARROW_STR_DTYPE = pd.StringDtype("pyarrow", na_value=np.nan)
-    string_array: Any = pd.arrays.ArrowStringArray
-    return string_array(_arrow_strings_from_codes(categories, codes), dtype=_ARROW_STR_DTYPE)
+    return _pb._str_array(categories, codes)
 
 
 def _coerce_polars_telemetry_sentinels(frame):

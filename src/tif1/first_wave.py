@@ -56,6 +56,7 @@ revocation check (``http_revocation_check``), which is soft-fail there.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -88,7 +89,7 @@ BRIDGE_WARM_AFTER = 80
 class _Slot:
     """One in-flight first-wave fetch: set ``done`` once ``body`` and ``status`` are final."""
 
-    __slots__ = ("body", "deadline", "done", "status")
+    __slots__ = ("__weakref__", "body", "deadline", "done", "status")
 
     def __init__(self, deadline: float) -> None:
         self.done = threading.Event()
@@ -189,13 +190,14 @@ def take_status(url: str) -> tuple[int | None, bytes | None]:
 def prefetch(urls: list[str], *, timeout: float) -> list[str]:
     """Fetch ``urls`` into slots over the wave's connections, one daemon thread each.
 
-    The session lookahead of a season loop (Corinth C1,
-    :mod:`tif1.session_lookahead`): the bodies are handed over through
-    :func:`pending`/:func:`take` exactly like the first wave's, so a later
-    load of those files takes them instead of requesting them. Only runs once
-    a wave was started in this process (its client is reused; a request
-    waits, bounded, while that client is still being built). URLs that
-    already have a slot are skipped. Never raises.
+    Used by the session lookahead of a season loop (Corinth C1,
+    :mod:`tif1.session_lookahead`) and by the lone-lap lookahead of a loop
+    over the drivers (Nemea NM10, ``Session._queue_lone_lookahead``): the
+    bodies are handed over through :func:`pending`/:func:`take` exactly like
+    the first wave's, so a later load of those files takes them instead of
+    requesting them. Only runs once a wave was started in this process (its
+    client is reused; a request waits, bounded, while that client is still
+    being built). URLs that already have a slot are skipped. Never raises.
 
     Returns:
         The URLs that got a slot (``[]`` when no wave ran).
@@ -592,6 +594,29 @@ def fetch_status(url: str, *, timeout: float) -> tuple[int | None, bytes | None]
     except Exception as e:  # never surfaces: niquests fetches the file
         logger.debug("Stdlib fetch of %s failed: %s", url, e)
         return None, None
+
+
+def _after_fork_in_child() -> None:
+    """Forget the parent's slots, connections and locks in a forked child.
+
+    Two processes must not use one TLS connection, no thread of the child
+    fills an open slot, and a lock may have been held at the fork.
+    """
+    global _client_lock, _client_settled, _slots_lock, _warm_started
+    _slots_lock = threading.Lock()
+    _client_lock = threading.Lock()
+    _slots.clear()
+    _warm_started = False
+    _client_settled = threading.Event()  # the old one's lock may be held too
+    _client_settled.set()
+    for client in (_client, _shared):
+        if client is not None:
+            client._lock = threading.Lock()
+            client._idle = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _decode(body: bytes, encoding: str) -> bytes | None:

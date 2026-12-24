@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from tif1.core_utils.constants import SERIAL_TO_PANDAS_MAX_ROWS
 from tif1.core_utils.runtime import import_supported_polars
 
 from .helpers import _ensure_polars_available
@@ -76,7 +77,9 @@ def polars_to_pandas(df: "pl.DataFrame", *, use_pyarrow: bool = True) -> pd.Data
 
     try:
         # Use to_pandas with use_pyarrow_extension_array=True for zero-copy via Arrow
-        return df.to_pandas(use_pyarrow_extension_array=use_pyarrow)
+        # (a frame of ordinary size on one thread, see _TIF1Frame.to_pandas)
+        options = {} if df.height > SERIAL_TO_PANDAS_MAX_ROWS else {"use_threads": False}
+        return df.to_pandas(use_pyarrow_extension_array=use_pyarrow, **options)
     except Exception as e:
         logger.warning(f"Zero-copy polars->pandas conversion failed: {e}")
         raise ValueError(f"Failed to convert polars DataFrame to pandas: {e}") from e

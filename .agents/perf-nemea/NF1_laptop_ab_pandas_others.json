@@ -1,0 +1,103 @@
+{
+ "lib": "pandas",
+ "pairs": 8,
+ "control_src": "~/.cache/tif1-perf/nemea/control/src",
+ "candidate_src": "~/.cache/tif1-perf/nemea/NF1/src",
+ "summary": {
+  "load_only": {
+   "import": {
+    "control_median": 13.3,
+    "candidate_median": 13.2,
+    "control_min": 12.8,
+    "candidate_min": 12.8,
+    "candidate_faster_pairs": "3/8"
+   },
+   "get_session": {
+    "control_median": 352.1,
+    "candidate_median": 364.6,
+    "control_min": 324.5,
+    "candidate_min": 320.1,
+    "candidate_faster_pairs": "3/8"
+   },
+   "load": {
+    "control_median": 14.6,
+    "candidate_median": 14.2,
+    "control_min": 14.0,
+    "candidate_min": 13.4,
+    "candidate_faster_pairs": "7/8"
+   },
+   "laps": {
+    "control_median": 0.0,
+    "candidate_median": 0.0,
+    "control_min": 0.0,
+    "candidate_min": 0.0,
+    "candidate_faster_pairs": "0/8"
+   },
+   "results": {
+    "control_median": 6.9,
+    "candidate_median": 7.1,
+    "control_min": 6.7,
+    "candidate_min": 6.9,
+    "candidate_faster_pairs": "1/8"
+   },
+   "in_process_total": {
+    "control_median": 388.7,
+    "candidate_median": 401.5,
+    "control_min": 358.6,
+    "candidate_min": 355.9,
+    "candidate_faster_pairs": "2/8"
+   },
+   "process_wall": {
+    "control_median": 458.5,
+    "candidate_median": 476.1,
+    "control_min": 433.6,
+    "candidate_min": 424.1,
+    "candidate_faster_pairs": "3/8"
+   }
+  },
+  "driver_tel": {
+   "import": {
+    "control_median": 13.9,
+    "candidate_median": 13.3,
+    "control_min": 12.8,
+    "candidate_min": 12.9,
+    "candidate_faster_pairs": "4/8"
+   },
+   "get_session": {
+    "control_median": 366.5,
+    "candidate_median": 370.9,
+    "control_min": 336.0,
+    "candidate_min": 345.7,
+    "candidate_faster_pairs": "3/8"
+   },
+   "laps": {
+    "control_median": 3.5,
+    "candidate_median": 3.3,
+    "control_min": 3.1,
+    "candidate_min": 3.1,
+    "candidate_faster_pairs": "6/8"
+   },
+   "driver_tel": {
+    "control_median": 102.2,
+    "candidate_median": 84.0,
+    "control_min": 35.9,
+    "candidate_min": 40.4,
+    "candidate_faster_pairs": "4/8"
+   },
+   "in_process_total": {
+    "control_median": 489.7,
+    "candidate_median": 482.2,
+    "control_min": 388.7,
+    "candidate_min": 426.1,
+    "candidate_faster_pairs": "5/8"
+   },
+   "process_wall": {
+    "control_median": 577.1,
+    "candidate_median": 563.6,
+    "control_min": 470.3,
+    "candidate_min": 511.2,
+    "candidate_faster_pairs": "5/8"
+   }
+  }
+ }
+}

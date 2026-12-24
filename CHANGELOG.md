@@ -19,22 +19,18 @@ The project uses semantic versioning. Release dates are listed in `YYYY-MM-DD` f
   `iterlaps`, fastest laps, results) runs in 269 ms instead of 354 ms. A
   notebook that later resamples or merges telemetry still imports numpy at
   that point, so its total time is unchanged.
-- Warm pandas sessions decompress the frame tier's driver rows into
-  huge-page buffers on Linux with `tif1-native` 0.2.1 (now the minimum
-  version, see Changed).
-  `tif1_native.lz4_frame_decompress_into` decodes a row's lz4 frame with
-  liblz4 (the same decoder pyarrow's codec uses; 2.5% faster than it on the
-  rows, 1.7x faster than a pure-Rust decoder) and the GIL released, into an
-  anonymous private mapping advised `MADV_HUGEPAGE` (2 MB pages), instead
-  of 123 MB of fresh memory zero-filled one 4 KB fault at a time. Fresh
-  process, 2025 Bahrain race: `fetch_all_laps_telemetry()` takes 26 500
-  minor faults instead of 56 700, with 93 ms of system time instead of
-  147-155 ms and no extra user CPU. Per-lap `get_car_data()` over a driver:
-  27.2 -> 23.1 ms; `laps.pick_driver("VER").telemetry`: 26.1 -> 24.1 ms; the
-  `iterlaps()` telemetry loop 148 -> 142 ms; the whole `fetch_all` call is
-  unchanged within noise. Rows under 2 MB, Windows, macOS, Pyodide, THP
-  `never`, older wheels and `TIF1_DISABLE_NATIVE=1` keep the pyarrow codec.
+- `tif1-native` 0.2.1 has a new function, `lz4_frame_decompress_into`, which
+  decodes an lz4 frame into a buffer of the caller with the GIL released.
   Building `tif1-native` from source now needs a C compiler as well as Rust.
+  An earlier draft of this entry said that warm pandas sessions use it to
+  decompress cache rows into huge memory pages. That code is gone before any
+  release: rows decompress through pyarrow's lz4 codec into memory of the
+  system allocator, with no request for huge pages. When the memory of the
+  computer is fragmented, Linux stops the process in each huge-page fault to
+  move memory: the 20 driver rows of a race took 633 ms with huge pages and 83
+  ms without (laptop). When free huge pages are plentiful they are a little
+  faster: a `car_data` loop over 20 drivers takes 162 ms without them instead
+  of 152 ms (test server).
 - A warm polars session no longer imports pyarrow when the legacy
   per-lap frame table has no rows for the laps it wants. The empty lookup
   loaded the lz4 codec anyway (~110 ms of pyarrow and numpy imports).
@@ -320,6 +316,95 @@ of both backends is unchanged (133 pandas, 131 polars).
   `get_fastest_lap_tel_async()` takes 12 ms instead of 137 ms the first time
   and `load_async()` 8 ms instead of 14 ms (pandas 32 -> 21 ms).
 
+### Performance — Nemea series (2026-12-24)
+
+Whole-process or per-call medians on the 2025 Bahrain race, from a test
+server with a warm cache unless a line says otherwise. "Laptop" marks numbers
+measured on a laptop only. The gains overlap, so do not add them up.
+
+Combined effect against the Mycenae tree, whole process, warm cache, 8 pairs:
+`load()` and then the fastest laps of all drivers with telemetry takes 277 ms
+instead of 338 on pandas and 171 instead of 217 on polars (8 of 8), peak
+memory 135 instead of 370 MB and 88 instead of 357 MB. `load()` and then
+`car_data` of every driver and repeated driver telemetry takes 408 instead of
+523 ms on pandas (8 of 8), but its peak memory is 426 instead of 375 MB. A
+script with the `tif1.utils` time helpers takes
+244 instead of 544 ms on pandas and 309 instead of 615 on polars (8 of 8). A
+qualifying analysis takes 235 instead of 252 ms on pandas (6 of 8) and is
+unchanged on polars. Opening a session, results, and scripts that read every
+lap of one driver are unchanged.
+
+- After `load()` on a cached pandas session, a driver's first lap is built from
+  its own cached payload instead of the row with all laps of the driver. The
+  fastest lap of all 20 drivers: 104 -> 68 ms, peak memory 391 -> 157 MB
+  (qualifying 58 -> 47 ms). The cost: a script that then reads the drivers'
+  other laps takes about 22 ms longer.
+- The same on polars for `lap.telemetry` and `lap.get_car_data()`: 75 -> 32 ms,
+  peak memory 357 -> 88 MB. The cost is 23-37 ms (laptop) if the script then
+  reads the drivers' other laps.
+- On an empty cache, a loop over the drivers after `load()` that reads the
+  fastest lap of each, or the same lap number of each, now fetches the next
+  2, then 4, then 8 laps ahead. The loop must follow the driver order of the
+  laps table, which is usually that of `session.drivers`. Whole process, 20
+  drivers, real CDN: pandas 1182 -> 670 ms, polars 1024 -> 431 ms (faster in 4
+  of 5 pairs each). There is no clear difference for up to three drivers. The
+  cost: a loop that stops early leaves up to 8 files of about 60 KB unread. On
+  a slow link (1 Mbit/s or less, simulated) there is no gain: a loop over 12
+  drivers takes 0.4 to 1 s longer, and one or two files are fetched twice.
+- `laps.pick_drivers(d).pick_fastest()` on pandas is about 3 times faster: a
+  loop over 20 drivers takes 3.7 ms instead of 12.4 ms.
+- Without `load()`, selecting a driver's fastest lap and reading its telemetry
+  on a cached pandas session takes 4.4 ms instead of 7.9 ms, together with the
+  faster selection above. The time of the whole script does not change
+  measurably.
+- On polars, a loop that reads `session.car_data[driver]` of every driver on a
+  cached session without `load()` takes 82 ms instead of 181 ms (4 cores; whole
+  script 311 -> 208 ms). From the fourth driver on, a loop that follows
+  `session.drivers` or the laps table reads the next drivers in worker threads,
+  and the joined laps share the memory of the stored rows. One driver alone is
+  about 3 ms faster. The cost: peak memory is about 5% higher for the whole
+  loop, and up to 70% higher (138 MB) when it stops at about ten drivers. A
+  loop over exactly four drivers can lose up to 4 ms, and a
+  `fetch_all_laps_telemetry()` after the loop takes about 8 ms longer.
+- `session.car_data[driver]` and `laps.pick_drivers(driver).telemetry` on a
+  cached pandas session are faster: a loop over all drivers of a race takes 140
+  ms instead of 190 ms, one driver 15 ms instead of 22 ms (4 cores). The text
+  columns are built once, for the samples that are kept, and the lap list is
+  read from the stored columns.
+- From the third time on, `laps.pick_drivers(d).telemetry` after `load()` on
+  pandas takes 18 ms instead of 51 ms for six drivers, also when each call
+  selects other laps. Ten different lap selections of one driver: whole script
+  308 -> 262 ms. The session holds the data of at most six such drivers in
+  memory (about 80 MB in a race). The cost: the second request for six drivers
+  takes 56 ms instead of 47 ms.
+- On a computer with fragmented memory, the first `session.results` of a pandas
+  script that reads laps and results without `load()` takes 7 ms instead of 43
+  ms (laptop), and the text columns of the telemetry of a race 12-19 ms instead
+  of 54-81 ms (laptop). With healthy memory the first gains 2 ms and the second
+  nothing. A later step that builds a text column with pyarrow, for example a
+  filter on a text column, can pay a part of that time instead.
+- Charts saved as PNG are encoded about 30% faster: the chart call is 8-10 ms
+  (5-7%) shorter at 150 dpi, and saving a large chart at 300 dpi 40-110 ms. The
+  pixels are the same. The files are 6-7% larger on average, and up to 53%
+  larger for single charts.
+- An `iterlaps()` loop that reads the telemetry of a race on a cached polars
+  session is about 7% faster on 4 cores (whole script 255 -> 236 ms), and peak
+  memory is about 25 MB lower there. One read of a whole race gains less.
+- `to_pandas()` of polars laps no longer starts pyarrow's thread pool: the first
+  call takes 153 ms instead of 185 ms (most of it is imports), later calls 1.2
+  ms instead of 3.6 ms.
+- `session.event` on a polars session no longer imports pandas (see Changed):
+  the first read takes 1 ms instead of 360 ms, and a script that draws one
+  chart title 281 ms instead of 626 ms (laptop).
+- `import tif1.utils` no longer imports pandas and numpy: 0.4 ms instead of 161
+  ms in a polars script. `to_datetime` reads an ISO string without pandas'
+  format detection (1,000 strings: 136 -> 1 ms; one call gains nothing), and
+  repeated `delta_time` calls on polars laps are about 40% faster (3.9 -> 2.3
+  ms). The first `delta_time` call of a polars script imports pandas now (its
+  result is a pandas Series), not the import of the module.
+- A polars script that reads laps and results no longer loads the shared
+  model module, about 3 ms less start-up work.
+
 ### Changed
 
 - **`session.load()` no longer fetches telemetry by default** (different
@@ -381,8 +466,8 @@ of both backends is unchanged (133 pandas, 131 polars).
 - The perf gate's `notebook` workload loads with `telemetry="eager"`, the
   path its baseline was measured on.
 - Dependencies: the `tif1-native` requirement is now `>=0.2.1,<0.4`
-  (`uv.lock` 0.2.0 -> 0.2.1). 0.2.1 is the release with the liblz4 decoder
-  and the huge-page buffers above. The `tel.v2` decoder kernels
+  (`uv.lock` 0.2.0 -> 0.2.1). 0.2.1 is the release with
+  `lz4_frame_decompress_into`, which `tif1` itself no longer calls. The `tel.v2` decoder kernels
   (`tel_integ`, `tel_accx`, `tel_lateral`, `tel_spline`, `tel_interp`,
   `tel_apply`) are in `native/` (crate version 0.3.0) but not released:
   they ship in `tif1-native` 0.3.0, and until it is installed the columnar
@@ -400,6 +485,72 @@ of both backends is unchanged (133 pandas, 131 polars).
   read-only (`to_numpy(writable=True)` gives a writable copy). A lap of an
   `iterlaps()` loop shows the laps as they were when the loop started, also in
   `lap.frame`.
+
+- **`session.event` on a polars session is a `tif1.PolarsEvent`**, not the
+  pandas `Event`. The labels, their order, `event["EventName"]`,
+  `event.EventName`, `event.get()`, `in`, iteration over the values, the
+  printed text and the `get_session*` methods are the same.
+  `event.to_pandas()` returns the pandas `Event`. Pandas sessions and
+  `tif1.get_event()` do not change, and `session.date` is still a
+  `pd.Timestamp`. What differs:
+  - Dates are `datetime` (they were `pd.Timestamp`), the difference of two is
+    a `timedelta`, and a missing date is `None` (it was `NaT`).
+  - `isinstance(event, pd.Series)` and `isinstance(event, tif1.events.Event)`
+    are `False`. `isinstance(event, collections.abc.Mapping)` is `True`, but
+    iteration gives the values: use `keys()`, `items()` or `dict(event)`.
+  - `event == other` gives one bool, and `if event:` is true (it raised
+    `ValueError`).
+  - `keys()` and `index` are not a `pd.Index`, and `values` is a method. A
+    list of labels gives a `dict`, which iterates over the labels. A slice of
+    labels raises `KeyError`.
+  - The event is read-only.
+  - `pd.Series(event)` has no name, and the rows of `pd.DataFrame([event])`
+    are numbered from 0.
+  - `pd.DataFrame(event)`, `pd.isna(event)`, `np.asarray(event)`, `pd.concat`
+    and the Series methods (`.loc`, `.iloc`, `.isna()`, `.copy()`, ...) raise
+    an error.
+  - A pickled event loads as a `PolarsEvent`.
+- `to_pandas()` of polars laps, telemetry and results converts frames of up to
+  100,000 rows on one thread. `to_pandas(use_threads=True)` restores the thread
+  pool. The plain polars frames that `filter` and `select` return keep polars'
+  own method.
+- `lazy_telemetry_lookahead=0` also turns off the one-lap fetches ahead of a loop
+  over the drivers. The other values do not change them.
+
+### Fixed (Nemea series)
+
+- A `Session`, one of its laps or drivers, and the laps and results of a pandas
+  session can be pickled, so they work as arguments of `multiprocessing` and
+  other process pools. They raised `TypeError` before. A pickled object brings
+  its session with the laps table (about 0.4 MB on pandas and 0.5 MB on polars
+  for one lap of a race), but no
+  telemetry: the other process reads that from the same cache directory, or
+  fetches it. A pickled polars `session.laps`, results or telemetry frame loses
+  its session, and its laps then give empty telemetry: send the `Session`, a
+  `PolarsLap` or a `PolarsDriver`. `copy.deepcopy(session)` gives an independent
+  session.
+- On a polars session, the driver and team lookups of `tif1.plotting`
+  (`get_driver_color`, `get_team_color`, ...) raised `KeyError`, and the lists
+  (`list_team_names`, `get_driver_color_mapping`, ...) were empty. They now
+  work, and they do not import pandas there.
+- A damaged telemetry or laps row in the cache could raise an error. It now
+  counts as missing, and the data is built again.
+- `tif1.utils.delta_time` returned an empty result for the telemetry frame of a
+  polars session.
+- On pandas, a change to the array of a column of `laps.pick_driver(...)`, such as
+  `picked["WindDirection"].to_numpy()[0] = 0`, could also change `session.laps`.
+  The `pick_*` methods now return copies of the rows.
+- Forked worker processes (`multiprocessing` on Linux up to Python 3.13) that
+  used a session of their parent could share one of its HTTPS connections. A
+  worker could then get the lap of another worker, without an error. A worker
+  could also hang on a download, or wait up to 30 s for each write to the
+  cache. A forked process now opens its own connections, threads and cache.
+- A script that ended while telemetry was being stored could print an ignored
+  `AttributeError: 'NoneType' object has no attribute 'getpid'`.
+- Threads that read laps of the same pandas session at the same time could
+  raise `RuntimeError: dictionary changed size during iteration`.
+- A change to the `nGear` or `DRS` values of a lap that was read without
+  `load()` could also change that lap in later sessions of the same process.
 
 ### Fixed (Mycenae series)
 

@@ -1,0 +1,1036 @@
+diff --git a/native/src/framerow.rs b/native/src/framerow.rs
+new file mode 100644
+index 0000000..9f0eef0
+--- /dev/null
++++ b/native/src/framerow.rs
+@@ -0,0 +1,145 @@
++//! Frame-tier driver rows in one call (prototype, Nemea NF7; not used by tif1).
++//!
++//! A stored row is one lz4 frame whose content is a driver blob with its
++//! integer columns stored narrow at the end (`tif1.core_utils.frame_narrow`).
++//! `decode` decompresses the frame into the caller's buffer and widens the
++//! narrow columns in place; `strings` turns the dictionary codes of a `str`
++//! column into the three buffers of an Arrow `large_string` array. Neither
++//! needs the interpreter. Every offset comes from the stored plan and is
++//! checked against the buffer; integer arithmetic wraps, as numpy's does.
++
++use crate::lz4;
++
++/// One widening step of the plan; offsets are bytes in the expanded row,
++/// `src` is relative to the narrow tail.
++pub enum Op {
++    Int { dst: usize, n: usize, width: usize, src: usize, unit: i64, add: i64, base: Option<usize> },
++    Ref { dst: usize, n: usize, add: i64, base: usize },
++    Codes { dst: usize, n: usize, width: usize, src: usize },
++}
++
++/// The buffers of a `large_string` array: validity bitmap (only with nulls), offsets, bytes.
++pub struct Strings {
++    pub validity: Option<Vec<u8>>,
++    pub offsets: Vec<i64>,
++    pub data: Vec<u8>,
++    pub nulls: usize,
++}
++
++const OUTSIDE: &str = "op outside the row";
++
++fn region(len: usize, at: usize, n: usize, width: usize) -> Result<std::ops::Range<usize>, String> {
++    n.checked_mul(width)
++        .and_then(|bytes| at.checked_add(bytes))
++        .filter(|&end| end <= len)
++        .map(|end| at..end)
++        .ok_or_else(|| OUTSIDE.to_string())
++}
++
++fn i64_at(raw: &[u8]) -> i64 {
++    i64::from_le_bytes(raw.try_into().expect("8-byte chunk"))
++}
++
++/// `out[i] = enc[i] * unit + add`, for a `W`-byte signed `enc`.
++fn widen<const W: usize>(out: &mut [u8], enc: &[u8], unit: i64, add: i64, read: fn([u8; W]) -> i64) {
++    for (o, e) in out.chunks_exact_mut(8).zip(enc.chunks_exact(W)) {
++        let e = read(e.try_into().expect("W-byte chunk"));
++        o.copy_from_slice(&e.wrapping_mul(unit).wrapping_add(add).to_le_bytes());
++    }
++}
++
++fn widen_codes<const W: usize>(out: &mut [u8], enc: &[u8], read: fn([u8; W]) -> i32) {
++    for (o, e) in out.chunks_exact_mut(4).zip(enc.chunks_exact(W)) {
++        o.copy_from_slice(&read(e.try_into().expect("W-byte chunk")).to_le_bytes());
++    }
++}
++
++/// `out[i] += ref[i]` where both are regions of `row` that do not overlap.
++fn add_column(row: &mut [u8], dst: std::ops::Range<usize>, base: std::ops::Range<usize>) -> Result<(), String> {
++    let (out, from) = if base.end <= dst.start {
++        let (head, tail) = row.split_at_mut(dst.start);
++        (&mut tail[..dst.len()], &head[base])
++    } else if dst.end <= base.start {
++        let (head, tail) = row.split_at_mut(base.start);
++        (&mut head[dst], &tail[..base.len()])
++    } else {
++        return Err("op overlaps its reference".to_string());
++    };
++    for (o, b) in out.chunks_exact_mut(8).zip(from.chunks_exact(8)) {
++        let sum = i64_at(o).wrapping_add(i64_at(b));
++        o.copy_from_slice(&sum.to_le_bytes());
++    }
++    Ok(())
++}
++
++/// Decompress `src` into `row` and apply the plan's ops; `row` is then the driver blob.
++pub fn decode(src: &[u8], row: &mut [u8], tail_at: usize, tail_len: usize, ops: &[Op]) -> Result<(), String> {
++    let written = lz4::decode_frame_into(src, row).map_err(|e| e.message())?;
++    let tail_range = region(row.len(), tail_at, tail_len, 1)?;
++    if written != tail_range.end {
++        return Err("content does not end with the plan's tail".to_string());
++    }
++    // The widened columns overwrite the tail they are read from.
++    let tail = row[tail_range].to_vec();
++    for op in ops {
++        match *op {
++            Op::Int { dst, n, width, src, unit, add, base } => {
++                let enc = &tail[region(tail.len(), src, n, width)?];
++                let at = region(row.len(), dst, n, 8)?;
++                let out = &mut row[at.clone()];
++                match width {
++                    1 => widen::<1>(out, enc, unit, add, |b| i8::from_le_bytes(b).into()),
++                    2 => widen::<2>(out, enc, unit, add, |b| i16::from_le_bytes(b).into()),
++                    4 => widen::<4>(out, enc, unit, add, |b| i32::from_le_bytes(b).into()),
++                    _ => return Err("unknown integer width".to_string()),
++                }
++                if let Some(base) = base {
++                    let base = region(row.len(), base, n, 8)?;
++                    add_column(row, at, base)?;
++                }
++            }
++            Op::Ref { dst, n, add, base } => {
++                let at = region(row.len(), dst, n, 8)?;
++                let base = region(row.len(), base, n, 8)?;
++                for o in row[at.clone()].chunks_exact_mut(8) {
++                    o.copy_from_slice(&add.to_le_bytes());
++                }
++                add_column(row, at, base)?;
++            }
++            Op::Codes { dst, n, width, src } => {
++                let enc = &tail[region(tail.len(), src, n, width)?];
++                let at = region(row.len(), dst, n, 4)?;
++                match width {
++                    1 => widen_codes::<1>(&mut row[at], enc, |b| i8::from_le_bytes(b).into()),
++                    2 => widen_codes::<2>(&mut row[at], enc, |b| i16::from_le_bytes(b).into()),
++                    4 => widen_codes::<4>(&mut row[at], enc, i32::from_le_bytes),
++                    _ => return Err("unknown code width".to_string()),
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++/// The strings `categories[code]` of the `n` int32 codes at `at` (negative = null).
++pub fn strings(row: &[u8], at: usize, n: usize, categories: &[Vec<u8>]) -> Result<Strings, String> {
++    let codes = &row[region(row.len(), at, n, 4)?];
++    let mut offsets = Vec::with_capacity(n + 1);
++    offsets.push(0i64);
++    let mut data = Vec::with_capacity(n * categories.iter().map(Vec::len).max().unwrap_or(0));
++    let mut validity: Option<Vec<u8>> = None;
++    let mut nulls = 0;
++    for (i, raw) in codes.chunks_exact(4).enumerate() {
++        let code = i32::from_le_bytes(raw.try_into().expect("4-byte chunk"));
++        if code < 0 {
++            let bits = validity.get_or_insert_with(|| vec![0xff; n.div_ceil(8)]);
++            bits[i / 8] &= !(1 << (i % 8));
++            nulls += 1;
++        } else {
++            let text = categories.get(code as usize).ok_or("code outside its categories")?;
++            data.extend_from_slice(text);
++        }
++        offsets.push(data.len() as i64);
++    }
++    Ok(Strings { validity, offsets, data, nulls })
++}
+diff --git a/native/src/ipcrow.rs b/native/src/ipcrow.rs
+new file mode 100644
+index 0000000..94ba6fc
+--- /dev/null
++++ b/native/src/ipcrow.rs
+@@ -0,0 +1,590 @@
++//! Polars driver rows of the frame tier without the GIL (prototype, Nemea NF7; not used by tif1).
++//!
++//! A row is an Arrow IPC file with one record batch whose buffers are lz4
++//! frames. `read` parses the stream past the file magic (flatbuffer metadata,
++//! dictionaries, the batch) and decompresses every buffer into one allocation;
++//! `export` hands the result over through the Arrow C stream interface, which
++//! polars imports without a copy. Only the types tif1 writes are read
++//! (`format_of`); anything else is an error and the caller uses polars' reader.
++//! Lengths, dictionary keys, string views and their UTF-8 are checked, since
++//! the importer trusts them.
++
++use std::ffi::{c_char, c_int, c_void, CString};
++use std::ptr::{null, null_mut};
++use std::sync::Arc;
++
++use crate::lz4;
++
++type Res<T> = Result<T, String>;
++
++const ALIGN: usize = 64;
++
++fn bad(what: &str) -> String {
++    format!("unsupported or corrupt Arrow IPC row: {what}")
++}
++
++fn bytes<const N: usize>(data: &[u8], at: usize) -> Res<[u8; N]> {
++    at.checked_add(N)
++        .and_then(|end| data.get(at..end))
++        .and_then(|s| s.try_into().ok())
++        .ok_or_else(|| bad("truncated"))
++}
++
++fn i64_at(data: &[u8], at: usize) -> Res<i64> {
++    bytes(data, at).map(i64::from_le_bytes)
++}
++
++fn u32_at(data: &[u8], at: usize) -> Res<usize> {
++    bytes(data, at).map(|b| u32::from_le_bytes(b) as usize)
++}
++
++fn size(value: i64) -> Res<usize> {
++    usize::try_from(value).map_err(|_| bad("negative length"))
++}
++
++/// A flatbuffer table: its bytes and the position it starts at.
++#[derive(Clone, Copy)]
++struct Table<'a> {
++    data: &'a [u8],
++    at: usize,
++}
++
++impl<'a> Table<'a> {
++    fn root(data: &'a [u8]) -> Res<Self> {
++        Ok(Table { data, at: u32_at(data, 0)? })
++    }
++
++    fn field(&self, index: usize) -> Res<Option<usize>> {
++        let back = i32::from_le_bytes(bytes(self.data, self.at)?);
++        let vtable = usize::try_from(self.at as i64 - i64::from(back)).map_err(|_| bad("vtable"))?;
++        let slot = 4 + 2 * index;
++        if slot >= u16::from_le_bytes(bytes(self.data, vtable)?) as usize {
++            return Ok(None);
++        }
++        let offset = u16::from_le_bytes(bytes(self.data, vtable + slot)?) as usize;
++        Ok((offset != 0).then_some(self.at + offset))
++    }
++
++    fn byte(&self, index: usize) -> Res<u8> {
++        Ok(match self.field(index)? {
++            Some(at) => bytes::<1>(self.data, at)?[0],
++            None => 0,
++        })
++    }
++
++    fn short(&self, index: usize) -> Res<i16> {
++        self.field(index)?.map_or(Ok(0), |at| bytes(self.data, at).map(i16::from_le_bytes))
++    }
++
++    fn int(&self, index: usize) -> Res<i32> {
++        self.field(index)?.map_or(Ok(0), |at| bytes(self.data, at).map(i32::from_le_bytes))
++    }
++
++    fn long(&self, index: usize) -> Res<i64> {
++        self.field(index)?.map_or(Ok(0), |at| i64_at(self.data, at))
++    }
++
++    fn target(&self, index: usize) -> Res<Option<usize>> {
++        self.field(index)?.map(|at| Ok(at + u32_at(self.data, at)?)).transpose()
++    }
++
++    fn table(&self, index: usize) -> Res<Option<Table<'a>>> {
++        Ok(self.target(index)?.map(|at| Table { data: self.data, at }))
++    }
++
++    /// `(position of the first item, item count)` of a vector field.
++    fn vector(&self, index: usize) -> Res<(usize, usize)> {
++        Ok(match self.target(index)? {
++            Some(at) => (at + 4, u32_at(self.data, at)?),
++            None => (0, 0),
++        })
++    }
++
++    fn tables(&self, index: usize) -> Res<Vec<Table<'a>>> {
++        let (first, n) = self.vector(index)?;
++        (0..n)
++            .map(|i| {
++                let at = first + 4 * i;
++                Ok(Table { data: self.data, at: at + u32_at(self.data, at)? })
++            })
++            .collect()
++    }
++
++    fn text(&self, index: usize) -> Res<String> {
++        let (first, n) = self.vector(index)?;
++        let raw = first.checked_add(n).and_then(|end| self.data.get(first..end));
++        String::from_utf8(raw.ok_or_else(|| bad("text"))?.to_vec()).map_err(|_| bad("text"))
++    }
++}
++
++struct Field {
++    name: String,
++    /// Arrow C format of the column (the key type of a dictionary column).
++    format: String,
++    nullable: bool,
++    metadata: Vec<(String, String)>,
++    /// `(dictionary id, format of its values)`.
++    dictionary: Option<(i64, String)>,
++}
++
++/// The C format of a field's type; only what tif1's frames hold.
++fn format_of(kind: u8, ty: Option<Table<'_>>) -> Res<String> {
++    let ty = ty.ok_or_else(|| bad("no type"))?;
++    Ok(match kind {
++        2 => int_format(ty)?.to_string(),
++        3 if ty.short(0)? == 2 => "g".to_string(),
++        6 => "b".to_string(),
++        10 if ty.short(0)? == 3 => format!("tsn:{}", if ty.field(1)?.is_some() { ty.text(1)? } else { String::new() }),
++        18 if ty.short(0)? == 3 => "tDn".to_string(),
++        24 => "vu".to_string(),
++        _ => return Err(bad("column type")),
++    })
++}
++
++fn int_format(ty: Table<'_>) -> Res<&'static str> {
++    match (ty.int(0)?, ty.byte(1)? != 0) {
++        (64, true) => Ok("l"),
++        (32, false) => Ok("I"),
++        _ => Err(bad("integer type")),
++    }
++}
++
++fn read_field(field: Table<'_>) -> Res<Field> {
++    if !field.tables(5)?.is_empty() {
++        return Err(bad("nested column"));
++    }
++    let own = format_of(field.byte(2)?, field.table(3)?)?;
++    let (format, dictionary) = match field.table(4)? {
++        None => (own, None),
++        Some(encoding) => {
++            let keys = encoding.table(1)?.ok_or_else(|| bad("dictionary keys"))?;
++            (int_format(keys)?.to_string(), Some((encoding.long(0)?, own)))
++        }
++    };
++    let metadata = field
++        .tables(6)?
++        .iter()
++        .map(|pair| Ok((pair.text(0)?, pair.text(1)?)))
++        .collect::<Res<_>>()?;
++    Ok(Field { name: field.text(0)?, format, nullable: field.byte(1)? != 0, metadata, dictionary })
++}
++
++/// The buffers of one batch in a single zeroed allocation (fresh pages, so not written twice).
++struct Body {
++    raw: Vec<u8>,
++    shift: usize,
++}
++
++impl Body {
++    fn new(len: usize) -> Self {
++        let raw = vec![0u8; len + ALIGN];
++        let shift = raw.as_ptr().align_offset(ALIGN);
++        Body { raw, shift }
++    }
++
++    fn slice(&self, (at, len): (usize, usize)) -> &[u8] {
++        &self.raw[self.shift + at..self.shift + at + len]
++    }
++
++    fn slice_mut(&mut self, (at, len): (usize, usize)) -> &mut [u8] {
++        &mut self.raw[self.shift + at..self.shift + at + len]
++    }
++}
++
++struct Column {
++    rows: usize,
++    nulls: usize,
++    /// `(offset, length)` in `body`; `None` for an absent validity bitmap.
++    buffers: Vec<Option<(usize, usize)>>,
++    body: Arc<Body>,
++}
++
++fn read_batch(batch: Table<'_>, body: &[u8], formats: &[&str]) -> Res<Vec<Column>> {
++    let data = batch.data;
++    let compressed = match batch.table(3)? {
++        None => false,
++        Some(codec) if codec.byte(0)? == 0 && codec.byte(1)? == 0 => true,
++        Some(_) => return Err(bad("codec")),
++    };
++    let (nodes, n_nodes) = batch.vector(1)?;
++    let (entries, n_entries) = batch.vector(2)?;
++    let (variadic, n_variadic) = batch.vector(4)?;
++    if n_nodes != formats.len() {
++        return Err(bad("column count"));
++    }
++    // First pass: where every buffer lands.
++    let mut sources = Vec::with_capacity(n_entries); // (compressed bytes, stored as is)
++    let mut slots = Vec::with_capacity(n_entries);
++    let mut total = 0usize;
++    for i in 0..n_entries {
++        let at = size(i64_at(data, entries + 16 * i)?)?;
++        let len = size(i64_at(data, entries + 16 * i + 8)?)?;
++        let raw = at.checked_add(len).and_then(|end| body.get(at..end)).ok_or_else(|| bad("buffer"))?;
++        let (source, plain, out) = if !compressed || raw.is_empty() {
++            (raw, true, raw.len())
++        } else {
++            match i64_at(raw, 0)? {
++                -1 => (&raw[8..], true, raw.len() - 8),
++                // lz4 cannot expand more than 255 times: refuse a corrupt size before allocating.
++                n if n >= 0 && (n as usize) / 256 <= raw.len() => (&raw[8..], false, n as usize),
++                _ => return Err(bad("buffer size")),
++            }
++        };
++        sources.push((source, plain));
++        slots.push((total, out));
++        total = (total + out).next_multiple_of(ALIGN);
++    }
++    // The C interface wants a buffer with the sizes of a view column's data buffers.
++    let views = formats.iter().filter(|f| **f == "vu").count();
++    if views != n_variadic {
++        return Err(bad("view buffer counts"));
++    }
++    let sizes_at = total;
++    let mut memory = Body::new(total + 8 * n_entries);
++    for ((source, plain), slot) in sources.into_iter().zip(&slots) {
++        let out = memory.slice_mut(*slot);
++        if plain {
++            out.copy_from_slice(source);
++        } else if !out.is_empty() && lz4::decode_frame_into(source, out).map_err(|e| e.message())? != slot.1 {
++            return Err(bad("buffer content"));
++        }
++    }
++    // Second pass: the columns, each checked against its row count.
++    let mut columns = Vec::with_capacity(formats.len());
++    let (mut next, mut view, mut sizes) = (0usize, 0usize, sizes_at);
++    for (i, format) in formats.iter().enumerate() {
++        let rows = size(i64_at(data, nodes + 16 * i)?)?;
++        let nulls = size(i64_at(data, nodes + 16 * i + 8)?)?;
++        let extra = if *format == "vu" {
++            view += 1;
++            size(i64_at(data, variadic + 8 * (view - 1))?)?
++        } else {
++            0
++        };
++        let own = slots.get(next..next.saturating_add(2).saturating_add(extra)).ok_or_else(|| bad("buffer count"))?;
++        next += 2 + extra;
++        let bitmap = rows.div_ceil(8);
++        let need = match *format {
++            "b" => bitmap,
++            "I" => rows.checked_mul(4).ok_or_else(|| bad("rows"))?,
++            "vu" => rows.checked_mul(16).ok_or_else(|| bad("rows"))?,
++            _ => rows.checked_mul(8).ok_or_else(|| bad("rows"))?,
++        };
++        if own[1].1 < need || nulls > rows || (own[0].1 < bitmap && (nulls > 0 || own[0].1 > 0)) {
++            return Err(bad("buffer shorter than its column"));
++        }
++        let mut buffers = vec![(own[0].1 > 0).then_some(own[0]), Some(own[1])];
++        if *format == "vu" {
++            check_views(&memory, own, rows)?;
++            buffers.extend(own[2..].iter().map(|slot| Some(*slot)));
++            for slot in &own[2..] {
++                memory.slice_mut((sizes, 8)).copy_from_slice(&(slot.1 as i64).to_ne_bytes());
++                sizes += 8;
++            }
++            buffers.push(Some((sizes - 8 * extra, 8 * extra)));
++        }
++        columns.push((rows, nulls, buffers));
++    }
++    let body = Arc::new(memory);
++    Ok(columns
++        .into_iter()
++        .map(|(rows, nulls, buffers)| Column { rows, nulls, buffers, body: body.clone() })
++        .collect())
++}
++
++/// Every view points inside its data buffer and is UTF-8.
++fn check_views(memory: &Body, own: &[(usize, usize)], rows: usize) -> Res<()> {
++    for view in memory.slice(own[1]).chunks_exact(16).take(rows) {
++        let len = u32_at(view, 0)?;
++        let text = if len <= 12 {
++            &view[4..4 + len]
++        } else {
++            let (index, at) = (u32_at(view, 8)?, u32_at(view, 12)?);
++            let data = own.get(2 + index).ok_or_else(|| bad("view"))?;
++            memory.slice(*data).get(at..at + len).ok_or_else(|| bad("view"))?
++        };
++        if !text.is_ascii() && std::str::from_utf8(text).is_err() {
++            return Err(bad("text"));
++        }
++    }
++    Ok(())
++}
++
++pub struct Row {
++    fields: Vec<Field>,
++    columns: Vec<Column>,
++    /// Per column, its dictionary's values.
++    dictionaries: Vec<Option<Column>>,
++    rows: usize,
++}
++
++/// Read the IPC stream of one row (the file past its 8 magic bytes).
++pub fn read(stream: &[u8]) -> Res<Row> {
++    let mut fields: Vec<Field> = Vec::new();
++    let mut found: Vec<(i64, Column)> = Vec::new();
++    let mut at = 0usize;
++    loop {
++        if u32_at(stream, at)? != u32::MAX as usize {
++            return Err(bad("message"));
++        }
++        let meta_len = u32_at(stream, at + 4)?;
++        let meta = stream.get(at + 8..at + 8 + meta_len).ok_or_else(|| bad("message"))?;
++        if meta.is_empty() {
++            return Err(bad("no record batch"));
++        }
++        let message = Table::root(meta)?;
++        let body_len = size(message.long(3)?)?;
++        let start = at + 8 + meta_len;
++        let body = start.checked_add(body_len).and_then(|end| stream.get(start..end));
++        let body = body.ok_or_else(|| bad("message body"))?;
++        at = start + body_len;
++        let header = message.table(2)?.ok_or_else(|| bad("message header"))?;
++        match message.byte(1)? {
++            1 if fields.is_empty() => {
++                fields = header.tables(1)?.into_iter().map(read_field).collect::<Res<_>>()?;
++            }
++            2 => {
++                let id = header.long(0)?;
++                let known = fields.iter().filter_map(|f| f.dictionary.as_ref()).find(|d| d.0 == id);
++                let format = known.ok_or_else(|| bad("dictionary id"))?.1.as_str();
++                let batch = header.table(1)?.ok_or_else(|| bad("dictionary"))?;
++                let values = read_batch(batch, body, &[format])?.pop().ok_or_else(|| bad("dictionary"))?;
++                if header.byte(2)? != 0 || found.iter().any(|(other, _)| *other == id) {
++                    return Err(bad("dictionary update"));
++                }
++                found.push((id, values));
++            }
++            3 if !fields.is_empty() => {
++                let formats: Vec<&str> = fields.iter().map(|f| f.format.as_str()).collect();
++                let rows = size(header.long(0)?)?;
++                let columns = read_batch(header, body, &formats)?;
++                if columns.iter().any(|c| c.rows != rows) {
++                    return Err(bad("row count"));
++                }
++                // A second batch would be a second chunk: not a row tif1 wrote.
++                if u32_at(stream, at)? != u32::MAX as usize || u32_at(stream, at + 4)? != 0 {
++                    return Err(bad("more than one batch"));
++                }
++                let mut dictionaries = Vec::with_capacity(fields.len());
++                for (field, column) in fields.iter().zip(&columns) {
++                    dictionaries.push(match &field.dictionary {
++                        None => None,
++                        Some((id, _)) => {
++                            let i = found.iter().position(|(other, _)| other == id);
++                            let values = found.swap_remove(i.ok_or_else(|| bad("dictionary"))?).1;
++                            check_keys(column, values.rows)?;
++                            Some(values)
++                        }
++                    });
++                }
++                return Ok(Row { fields, columns, dictionaries, rows });
++            }
++            _ => return Err(bad("message kind")),
++        }
++    }
++}
++
++fn check_keys(column: &Column, values: usize) -> Res<()> {
++    let keys = column.buffers[1].map_or(&[][..], |slot| column.body.slice(slot));
++    let valid = |i: usize| {
++        column.buffers[0].is_none_or(|slot| column.body.slice(slot)[i / 8] >> (i % 8) & 1 == 1)
++    };
++    let mut keys = keys.chunks_exact(4).take(column.rows).enumerate();
++    match keys.all(|(i, k)| u32::from_le_bytes(k.try_into().expect("4 bytes")) < values as u32 || !valid(i)) {
++        true => Ok(()),
++        false => Err(bad("dictionary key")),
++    }
++}
++
++// -- Arrow C data and stream interface (https://arrow.apache.org/docs/format/CDataInterface.html) --
++
++#[repr(C)]
++pub struct ArrowSchema {
++    format: *const c_char,
++    name: *const c_char,
++    metadata: *const c_char,
++    flags: i64,
++    n_children: i64,
++    children: *mut *mut ArrowSchema,
++    dictionary: *mut ArrowSchema,
++    release: Option<unsafe extern "C" fn(*mut ArrowSchema)>,
++    private_data: *mut c_void,
++}
++
++#[repr(C)]
++pub struct ArrowArray {
++    length: i64,
++    null_count: i64,
++    offset: i64,
++    n_buffers: i64,
++    n_children: i64,
++    buffers: *mut *const c_void,
++    children: *mut *mut ArrowArray,
++    dictionary: *mut ArrowArray,
++    release: Option<unsafe extern "C" fn(*mut ArrowArray)>,
++    private_data: *mut c_void,
++}
++
++#[repr(C)]
++pub struct ArrowArrayStream {
++    get_schema: Option<unsafe extern "C" fn(*mut ArrowArrayStream, *mut ArrowSchema) -> c_int>,
++    get_next: Option<unsafe extern "C" fn(*mut ArrowArrayStream, *mut ArrowArray) -> c_int>,
++    get_last_error: Option<unsafe extern "C" fn(*mut ArrowArrayStream) -> *const c_char>,
++    release: Option<unsafe extern "C" fn(*mut ArrowArrayStream)>,
++    private_data: *mut c_void,
++}
++
++// SAFETY: the pointers lead to memory this module owns and never changes.
++unsafe impl Send for ArrowArrayStream {}
++
++/// What a schema's pointers lead to; freed by `release_schema`.
++struct SchemaParts {
++    format: CString,
++    name: CString,
++    metadata: Vec<u8>,
++    children: Vec<*mut ArrowSchema>,
++}
++
++struct ArrayParts {
++    buffers: Vec<*const c_void>,
++    children: Vec<*mut ArrowArray>,
++    _body: Option<Arc<Body>>,
++}
++
++unsafe extern "C" fn release_schema(schema: *mut ArrowSchema) {
++    let schema = &mut *schema;
++    let parts = Box::from_raw(schema.private_data.cast::<SchemaParts>());
++    let dictionary = (!schema.dictionary.is_null()).then_some(schema.dictionary);
++    for child in parts.children.iter().copied().chain(dictionary) {
++        let mut child = Box::from_raw(child);
++        if let Some(release) = child.release {
++            release(&mut *child);
++        }
++    }
++    schema.release = None;
++}
++
++unsafe extern "C" fn release_array(array: *mut ArrowArray) {
++    let array = &mut *array;
++    let parts = Box::from_raw(array.private_data.cast::<ArrayParts>());
++    let dictionary = (!array.dictionary.is_null()).then_some(array.dictionary);
++    for child in parts.children.iter().copied().chain(dictionary) {
++        let mut child = Box::from_raw(child);
++        if let Some(release) = child.release {
++            release(&mut *child);
++        }
++    }
++    array.release = None;
++}
++
++fn schema(format: &str, name: &str, nullable: bool, pairs: &[(String, String)], children: Vec<ArrowSchema>, dictionary: Option<ArrowSchema>) -> ArrowSchema {
++    let mut metadata = Vec::new();
++    if !pairs.is_empty() {
++        metadata.extend((pairs.len() as i32).to_ne_bytes());
++        for text in pairs.iter().flat_map(|(key, value)| [key, value]) {
++            metadata.extend((text.len() as i32).to_ne_bytes());
++            metadata.extend(text.as_bytes());
++        }
++    }
++    let boxed = |s: ArrowSchema| Box::into_raw(Box::new(s));
++    let mut parts = Box::new(SchemaParts {
++        format: CString::new(format).unwrap_or_default(),
++        name: CString::new(name).unwrap_or_default(),
++        metadata,
++        children: children.into_iter().map(boxed).collect(),
++    });
++    ArrowSchema {
++        format: parts.format.as_ptr(),
++        name: parts.name.as_ptr(),
++        metadata: if parts.metadata.is_empty() { null() } else { parts.metadata.as_ptr().cast() },
++        flags: if nullable { 2 } else { 0 },
++        n_children: parts.children.len() as i64,
++        children: parts.children.as_mut_ptr(),
++        dictionary: dictionary.map_or(null_mut(), boxed),
++        release: Some(release_schema),
++        private_data: Box::into_raw(parts).cast(),
++    }
++}
++
++fn array(rows: usize, nulls: usize, buffers: Vec<*const c_void>, body: Option<Arc<Body>>, children: Vec<ArrowArray>, dictionary: Option<ArrowArray>) -> ArrowArray {
++    let boxed = |a: ArrowArray| Box::into_raw(Box::new(a));
++    let children = children.into_iter().map(boxed).collect();
++    let mut parts = Box::new(ArrayParts { buffers, children, _body: body });
++    ArrowArray {
++        length: rows as i64,
++        null_count: nulls as i64,
++        offset: 0,
++        n_buffers: parts.buffers.len() as i64,
++        n_children: parts.children.len() as i64,
++        buffers: parts.buffers.as_mut_ptr(),
++        children: parts.children.as_mut_ptr(),
++        dictionary: dictionary.map_or(null_mut(), boxed),
++        release: Some(release_array),
++        private_data: Box::into_raw(parts).cast(),
++    }
++}
++
++fn column_array(column: &Column, dictionary: Option<&Column>) -> ArrowArray {
++    let at = |slot: &Option<(usize, usize)>| slot.map_or(null(), |s| column.body.slice(s).as_ptr().cast());
++    let buffers = column.buffers.iter().map(at).collect();
++    let values = dictionary.map(|d| column_array(d, None));
++    array(column.rows, column.nulls, buffers, Some(column.body.clone()), Vec::new(), values)
++}
++
++struct Source {
++    row: Arc<Row>,
++    done: bool,
++}
++
++unsafe extern "C" fn get_schema(stream: *mut ArrowArrayStream, out: *mut ArrowSchema) -> c_int {
++    let source = &*(*stream).private_data.cast::<Source>();
++    let children = source.row.fields.iter().map(|f| {
++        let values = f.dictionary.as_ref().map(|(_, format)| schema(format, "", true, &[], Vec::new(), None));
++        schema(&f.format, &f.name, f.nullable, &f.metadata, Vec::new(), values)
++    });
++    out.write(schema("+s", "", false, &[], children.collect(), None));
++    0
++}
++
++unsafe extern "C" fn get_next(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int {
++    let source = &mut *(*stream).private_data.cast::<Source>();
++    if source.done {
++        (*out).release = None; // the end of the stream
++        return 0;
++    }
++    source.done = true;
++    let row = &source.row;
++    let children = row.columns.iter().zip(&row.dictionaries).map(|(c, d)| column_array(c, d.as_ref()));
++    out.write(array(row.rows, 0, vec![null()], None, children.collect(), None));
++    0
++}
++
++unsafe extern "C" fn get_last_error(_stream: *mut ArrowArrayStream) -> *const c_char {
++    null()
++}
++
++unsafe extern "C" fn release_stream(stream: *mut ArrowArrayStream) {
++    drop(Box::from_raw((*stream).private_data.cast::<Source>()));
++    (*stream).release = None;
++}
++
++/// A C stream over `row` (one batch); the consumer calls `release`.
++pub fn export(row: Arc<Row>) -> ArrowArrayStream {
++    ArrowArrayStream {
++        get_schema: Some(get_schema),
++        get_next: Some(get_next),
++        get_last_error: Some(get_last_error),
++        release: Some(release_stream),
++        private_data: Box::into_raw(Box::new(Source { row, done: false })).cast(),
++    }
++}
++
++impl ArrowArrayStream {
++    /// Release a stream nobody imported.
++    pub fn close(&mut self) {
++        if let Some(release) = self.release {
++            // SAFETY: `release` is `release_stream`, still set, so called once.
++            unsafe { release(self) }
++        }
++    }
++}
+diff --git a/native/src/lib.rs b/native/src/lib.rs
+index a0a2415..0802655 100644
+--- a/native/src/lib.rs
++++ b/native/src/lib.rs
+@@ -37,10 +37,12 @@ use pyo3::buffer::PyBuffer;
+ use pyo3::exceptions::PyValueError;
+ use pyo3::prelude::*;
+ 
++mod framerow;
++mod ipcrow;
+ mod lz4;
+ mod telcols;
+ mod telfile;
+-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
++use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyTuple};
+ 
+ enum Channel {
+     Ints(Vec<i64>),
+@@ -670,6 +672,128 @@ fn lz4_frame_decompress_into(
+     result.map_err(|e| PyValueError::new_err(e.message()))
+ }
+ 
++/// Prototype (Nemea NF7, not used by tif1): a narrowed frame-tier row in one call.
++///
++/// Decompresses the lz4 frame ``src`` into the writable buffer ``dst`` (the
++/// expanded length), widens its narrow columns by the stored plan's ``ops`` and
++/// builds the ``str`` columns, with the GIL released except for one call of
++/// ``header()``: it reads the blob's header from ``dst`` and returns the ``str``
++/// columns as ``(code offset, rows, [category bytes])``. Returns, per column,
++/// ``(validity or None, offsets, data, null count)``. Raises ``ValueError`` for
++/// a plan or a row it does not take; callers use the Python decoder then.
++#[pyfunction]
++fn frame_row_decode<'py>(
++    py: Python<'py>,
++    src: &Bound<'py, PyAny>,
++    dst: &Bound<'py, PyAny>,
++    tail_at: usize,
++    tail_len: usize,
++    ops: &Bound<'py, PyList>,
++    header: &Bound<'py, PyAny>,
++) -> PyResult<Bound<'py, PyList>> {
++    let width = |op: &Bound<'py, PyAny>| -> PyResult<usize> {
++        let name: String = op.get_item(3)?.extract()?;
++        match name.as_str() {
++            "|i1" => Ok(1),
++            "<i2" => Ok(2),
++            "<i4" => Ok(4),
++            _ => Err(PyValueError::new_err("unknown integer type")),
++        }
++    };
++    let ops = ops
++        .iter()
++        .map(|op| {
++            let at = |i: usize| -> PyResult<usize> { op.get_item(i)?.extract() };
++            let int = |i: usize| -> PyResult<i64> { op.get_item(i)?.extract() };
++            Ok(match at(0)? {
++                0 => framerow::Op::Int {
++                    dst: at(1)?,
++                    n: at(2)?,
++                    width: width(&op)?,
++                    src: at(4)?,
++                    unit: int(5)?,
++                    add: int(6)?,
++                    base: op.get_item(7)?.extract()?,
++                },
++                1 => framerow::Op::Ref { dst: at(1)?, n: at(2)?, add: int(3)?, base: at(4)? },
++                2 => framerow::Op::Codes { dst: at(1)?, n: at(2)?, width: width(&op)?, src: at(4)? },
++                _ => return Err(PyValueError::new_err("unknown op")),
++            })
++        })
++        .collect::<PyResult<Vec<_>>>()?;
++    let src_buf = PyBuffer::<u8>::get(src)?;
++    let dst_buf = PyBuffer::<u8>::get(dst)?;
++    if dst_buf.readonly() || !src_buf.is_c_contiguous() || !dst_buf.is_c_contiguous() {
++        return Err(PyValueError::new_err("buffers must be contiguous and the destination writable"));
++    }
++    let (src_addr, src_len) = (src_buf.buf_ptr() as usize, src_buf.len_bytes());
++    let (dst_addr, dst_len) = (dst_buf.buf_ptr() as usize, dst_buf.len_bytes());
++    py.detach(|| {
++        // SAFETY: as in `lz4_frame_decompress_into`: both exports pin their
++        // memory until the end of this function.
++        let src = unsafe { std::slice::from_raw_parts(src_addr as *const u8, src_len) };
++        let dst = unsafe { std::slice::from_raw_parts_mut(dst_addr as *mut u8, dst_len) };
++        framerow::decode(src, dst, tail_at, tail_len, &ops)
++    })
++    .map_err(PyValueError::new_err)?;
++    let columns: Vec<(usize, usize, Vec<Vec<u8>>)> = header.call0()?.extract()?;
++    let built = py
++        .detach(|| {
++            // SAFETY: as above; nothing writes the row any more.
++            let row = unsafe { std::slice::from_raw_parts(dst_addr as *const u8, dst_len) };
++            columns
++                .iter()
++                .map(|(at, n, categories)| framerow::strings(row, *at, *n, categories))
++                .collect::<Result<Vec<_>, _>>()
++        })
++        .map_err(PyValueError::new_err)?;
++    let out = PyList::empty(py);
++    for s in built {
++        out.append((
++            s.validity.map(|v| v.into_pyarray(py)),
++            s.offsets.into_pyarray(py),
++            s.data.into_pyarray(py),
++            s.nulls,
++        ))?;
++    }
++    Ok(out)
++}
++
++/// Prototype (Nemea NF7, not used by tif1): a decoded polars frame-tier row.
++/// ``pl.DataFrame(row)`` imports it through the Arrow PyCapsule interface.
++#[pyclass(frozen)]
++struct IpcRow {
++    row: std::sync::Arc<ipcrow::Row>,
++}
++
++#[pymethods]
++impl IpcRow {
++    #[pyo3(signature = (requested_schema=None))]
++    fn __arrow_c_stream__<'py>(
++        &self,
++        py: Python<'py>,
++        requested_schema: Option<&Bound<'py, PyAny>>,
++    ) -> PyResult<Bound<'py, PyCapsule>> {
++        let _ = requested_schema; // the producer may ignore it
++        PyCapsule::new_with_value_and_destructor(
++            py,
++            ipcrow::export(self.row.clone()),
++            c"arrow_array_stream",
++            |mut stream, _| stream.close(),
++        )
++    }
++}
++
++/// Prototype (Nemea NF7, not used by tif1): read the Arrow IPC stream of a polars
++/// frame-tier row (the stored file past its 8 magic bytes) with the GIL released.
++/// Raises ``ValueError`` for anything but the one-batch rows tif1 writes.
++#[pyfunction]
++fn ipc_row_read(py: Python<'_>, stream: &Bound<'_, PyBytes>) -> PyResult<IpcRow> {
++    let raw = stream.as_bytes();
++    let row = py.detach(|| ipcrow::read(raw)).map_err(PyValueError::new_err)?;
++    Ok(IpcRow { row: std::sync::Arc::new(row) })
++}
++
+ /// `tel.v2` `integ` column: ``values[rows[k]] = values[prev[k]] + increments[k]``
+ /// moved by the zigzag ULP distance ``zigzag[k]``, row after row, in place.
+ /// The GIL is released. Raises ``ValueError`` for inconsistent inputs.
+@@ -865,6 +989,9 @@ fn tel_decode_file(
+ fn tif1_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add_function(wrap_pyfunction!(decode_telemetry, m)?)?;
+     m.add_function(wrap_pyfunction!(lz4_frame_decompress_into, m)?)?;
++    m.add_function(wrap_pyfunction!(frame_row_decode, m)?)?;
++    m.add_function(wrap_pyfunction!(ipc_row_read, m)?)?;
++    m.add_class::<IpcRow>()?;
+     m.add_function(wrap_pyfunction!(tel_integ, m)?)?;
+     m.add_function(wrap_pyfunction!(tel_apply, m)?)?;
+     m.add_function(wrap_pyfunction!(tel_interp, m)?)?;
+diff --git a/tests/unit/test_nemea_nf7.py b/tests/unit/test_nemea_nf7.py
+new file mode 100644
+index 0000000..56b3498
+--- /dev/null
++++ b/tests/unit/test_nemea_nf7.py
+@@ -0,0 +1,126 @@
++"""Nemea NF7: the prototype row decoders of ``native/`` against the Python ones.
++
++No released ``tif1-native`` has them and tif1 does not call them: every test
++skips until an installed build does.
++"""
++
++from __future__ import annotations
++
++from itertools import pairwise
++
++import numpy as np
++import pandas as pd
++import polars as pl
++import pytest
++
++from tif1 import cache as cache_mod
++from tif1.core_utils import frame_codec, frame_narrow
++
++native = pytest.importorskip("tif1_native")
++if not hasattr(native, "frame_row_decode") or not hasattr(native, "ipc_row_read"):
++    pytest.skip("tif1-native has no frame-tier row decoders", allow_module_level=True)
++
++
++def _lap(lap: int, rows: int, ahead: list[str | None]) -> pd.DataFrame:
++    clock = np.arange(rows, dtype="int64") * 240_000_000 + lap * 90_000_000_000
++    return pd.DataFrame(
++        {
++            "Date": (clock + 1_744_553_294_267_000_000).view("M8[ns]"),
++            "SessionTime": clock.view("m8[ns]"),
++            "DriverAhead": pd.array([ahead[i % len(ahead)] for i in range(rows)], dtype="str"),
++            "Speed": np.sin(np.arange(rows)) * 300,
++            "nGear": pd.array(np.arange(rows) % 9, dtype="Int64"),
++            "Brake": np.arange(rows) % 3 == 0,
++            "Driver": np.full(rows, "VER", dtype=object),
++        }
++    )
++
++
++def _pandas_row() -> tuple[tuple, memoryview, bytes]:
++    frames = [(lap, _lap(lap, 700 + lap, ["4", None, "81"])) for lap in range(1, 9)]
++    prefix, content, _leftovers = frame_codec.encode_driver_row(frames)[:3]
++    assert prefix is not None
++    blob = cache_mod._compress_driver_row(prefix, content)
++    plan, inner = frame_narrow.split_row(blob)
++    return plan, inner, bytes(cache_mod._expand_narrow_row(blob, None))
++
++
++def test_pandas_row_equals_the_python_decoder() -> None:
++    (size, tail_at, tail_len, ops), inner, want = _pandas_row()
++    buffer = bytearray(size)
++    found: list[tuple[int, int, list[bytes]]] = []
++
++    def header() -> list[tuple[int, int, list[bytes]]]:
++        groups, body = frame_codec._driver_header(memoryview(buffer))
++        for _columns, _laps, lengths, specs in groups:
++            found.extend(
++                (body + spec[3], sum(lengths), [c.encode() for c in spec[2]])
++                for spec in specs
++                if spec[0] == "str"
++            )
++        return found
++
++    built = native.frame_row_decode(inner, buffer, tail_at, tail_len, ops, header)
++    assert bytes(buffer) == want
++    assert len(found) == len(built) >= 1
++    total_nulls = 0
++    for (at, n, categories), (validity, offsets, data, nulls) in zip(found, built, strict=True):
++        codes = np.frombuffer(want, "int32", n, at)
++        assert nulls == (codes < 0).sum()
++        total_nulls += nulls
++        if validity is None:
++            assert nulls == 0
++        else:
++            bits = np.unpackbits(validity, bitorder="little")[:n]
++            assert (bits == (codes >= 0)).all()
++        text = data.tobytes()
++        got = [text[a:b] for a, b in pairwise(offsets)]
++        assert got == [b"" if c < 0 else categories[c] for c in codes]
++    assert total_nulls > 0
++
++
++@pytest.mark.parametrize("field", [1, 2, 4])
++def test_pandas_row_refuses_an_op_outside_the_row(field: int) -> None:
++    (size, tail_at, tail_len, ops), inner, _want = _pandas_row()
++    moved = [list(op) for op in ops]
++    moved[0][field] = size
++    with pytest.raises(ValueError, match="outside"):
++        native.frame_row_decode(
++            inner, bytearray(size), tail_at, tail_len, [tuple(op) for op in moved], list
++        )
++
++
++def _polars_frame() -> pl.DataFrame:
++    n = 3000
++    return pl.DataFrame(
++        {
++            "Date": pl.Series(range(n), dtype=pl.Int64).cast(pl.Datetime("ns")),
++            "Time": pl.Series(range(n), dtype=pl.Int64).cast(pl.Duration("ns")),
++            "DriverAhead": [None if i % 7 == 0 else str(i % 20) for i in range(n)],
++            "Note": ["a string longer than a view holds é" if i % 5 else "" for i in range(n)],
++            "Speed": [None if i % 11 == 0 else i / 7 for i in range(n)],
++            "nGear": pl.Series(range(n), dtype=pl.Int64),
++            "Brake": [i % 3 == 0 for i in range(n)],
++            "Source": pl.Series(["merged"] * n, dtype=pl.Categorical),
++        }
++    )
++
++
++def test_polars_row_equals_the_polars_reader() -> None:
++    frame = _polars_frame()
++    blob = cache_mod._write_polars_ipc(frame)
++    row = native.ipc_row_read(blob[8:])
++    for _ in range(2):  # a row can be imported again
++        got = pl.DataFrame(row)
++        assert got.schema == frame.schema
++        assert got.n_chunks() == 1
++        assert got.equals(frame, null_equal=True)
++    del row
++    assert got.equals(frame, null_equal=True)  # the frame owns its memory
++
++
++def test_polars_row_refuses_a_cut_stream() -> None:
++    stream = cache_mod._write_polars_ipc(_polars_frame())[8:]
++    for end in (0, 3, 9, 500, len(stream) // 2):
++        with pytest.raises(ValueError, match="IPC row"):
++            native.ipc_row_read(stream[:end])

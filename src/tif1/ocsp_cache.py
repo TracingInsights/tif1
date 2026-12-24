@@ -39,6 +39,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from .core_utils.runtime import renew_locks_after_fork
+
 logger = logging.getLogger(__name__)
 
 #: SQLite ``json``-tier key of the persisted verdicts.
@@ -60,6 +62,7 @@ _OCSP_MODULE = "niquests.extensions.revocation._ocsp"
 #: judged not persistable; :func:`persist` skips them.
 _seen: set[str] = set()
 _lock = threading.Lock()
+renew_locks_after_fork(globals(), "_lock")
 
 
 def preload_hazmat() -> None:

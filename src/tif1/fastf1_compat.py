@@ -99,6 +99,7 @@ class Cache:
         if cache_module._cache is not None:
             cache_module._cache.close()
             cache_module._cache = None
+        cache_module._forked_parent = None  # a forked child: this directory, not its parent's
         cache_instance = cache_module.get_cache()
         if force_renew:
             cache_instance.clear()

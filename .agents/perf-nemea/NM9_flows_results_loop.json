@@ -1,0 +1,68 @@
+{
+ "lib": "pandas",
+ "pairs": 8,
+ "flows": {
+  "results_loop": {
+   "wall": [
+    583.4,
+    583.3,
+    5
+   ],
+   "load": [
+    32.3,
+    32.2,
+    4
+   ],
+   "get_driver_all": [
+    14.8,
+    15.1,
+    2
+   ],
+   "get_driver_all (2nd)": [
+    5.9,
+    5.8,
+    2
+   ],
+   "results_iter": [
+    1.0,
+    1.1,
+    2
+   ],
+   "results_iter (2nd)": [
+    0.9,
+    0.9,
+    1
+   ],
+   "driver_laps_all": [
+    11.6,
+    11.7,
+    1
+   ],
+   "driver_laps_all (2nd)": [
+    10.5,
+    10.4,
+    4
+   ],
+   "pick_team_all": [
+    14.4,
+    11.1,
+    7
+   ],
+   "pick_team_all (2nd)": [
+    13.2,
+    9.2,
+    6
+   ],
+   "total": [
+    491.0,
+    490.0,
+    5
+   ],
+   "rss_mb": [
+    112.0,
+    113.5,
+    1
+   ]
+  }
+ }
+}

@@ -1,0 +1,168 @@
+--- a/src/tif1/first_wave.py
++++ b/src/tif1/first_wave.py
+@@ -56,6 +56,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import threading
+ import time
+ from collections.abc import Callable
+@@ -594,6 +595,28 @@
+         return None, None
+ 
+ 
++def _after_fork_in_child() -> None:
++    """Forget the parent's slots, connections and locks in a forked child.
++
++    Two processes must not use one TLS connection, no thread of the child
++    fills an open slot, and a lock may have been held at the fork.
++    """
++    global _client_lock, _slots_lock, _warm_started
++    _slots_lock = threading.Lock()
++    _client_lock = threading.Lock()
++    _slots.clear()
++    _warm_started = False
++    _client_settled.set()
++    for client in (_client, _shared):
++        if client is not None:
++            client._lock = threading.Lock()
++            client._idle = {}
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_after_fork_in_child)
++
++
+ def _decode(body: bytes, encoding: str) -> bytes | None:
+     """Undo a gzip/deflate Content-Encoding (None for any other coding)."""
+     if encoding in ("", "identity"):
+--- a/src/tif1/http_session.py
++++ b/src/tif1/http_session.py
+@@ -2,6 +2,7 @@
+ 
+ import atexit
+ import logging
++import os
+ import threading
+ import time
+ from typing import Any
+@@ -480,5 +481,23 @@
+             logger.debug("Shared HTTP session closed")
+ 
+ 
++#: The parent's sessions in a forked child: kept, because closing one would
++#: write to connections the parent still uses.
++_inherited_sessions: list[Any] = []
++
++
++def _after_fork_in_child() -> None:
++    """A forked child opens its own session (the parent's connections are not its own)."""
++    global _session_lock, _shared_session
++    _session_lock = threading.Lock()
++    if _shared_session is not None:
++        _inherited_sessions.append(_shared_session)
++        _shared_session = None
++    _warmups.clear()
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_after_fork_in_child)
++
+ # Register cleanup on module unload
+ atexit.register(close_session)
+--- a/src/tif1/async_fetch.py
++++ b/src/tif1/async_fetch.py
+@@ -2,6 +2,7 @@
+ 
+ import atexit
+ import logging
++import os
+ import random
+ import sys
+ import threading
+@@ -135,6 +136,22 @@
+ _async_session = None
+ 
+ 
++def _after_fork_in_child() -> None:
++    """Forget the parent's pools and downloads: their threads are not in a forked child."""
++    global _async_session, _cleanup_lock, _driver_files_lock, _executor, _executor_lock
++    global _json_parse_executor, _json_parse_executor_lock
++    _executor = _json_parse_executor = _async_session = None
++    _executor_lock = threading.Lock()
++    _json_parse_executor_lock = threading.Lock()
++    _cleanup_lock = threading.Lock()
++    _driver_files_lock = threading.Lock()
++    _driver_files.clear()
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_after_fork_in_child)
++
++
+ def _get_executor() -> Any:  # Returns ThreadPoolExecutor
+     """Get or create shared thread pool executor (thread-safe).
+ 
+--- a/src/tif1/cache.py
++++ b/src/tif1/cache.py
+@@ -4320,7 +4320,9 @@
+     connections must not cross a fork, so it opens its own. A new process
+     whose cache directory was not configured opens ``cache_dir`` when that
+     holds a cache: a directory set in code (``Cache.enable_cache(path)``) is
+-    unknown to a spawned worker, which would fetch everything again.
++    unknown to a spawned worker, which would fetch everything again. A cache
++    opened here commits every write: workers share the one write lock of the
++    file, and a pool ends its workers without their exit hooks.
+     """
+     global _cache
+     from .config import _default_cache_dir, get_config
+@@ -4331,6 +4333,7 @@
+             if isinstance(cache, Cache) and cache._connection_pid not in (None, os.getpid()):
+                 _inherited_caches.append(cache)
+                 _cache = Cache(cache.cache_dir)
++                _cache._commit_interval = 1
+             return
+         default = str(_default_cache_dir())
+         if (
+@@ -4339,6 +4342,40 @@
+             and (Path(cache_dir) / "cache.sqlite").is_file()
+         ):
+             _cache = Cache(Path(cache_dir))
++            _cache._commit_interval = 1
++
++
++def _commit_before_fork() -> None:
++    """Commit the open cache and hold it still while the process forks.
++
++    SQLite keeps lock state per process and file. A child forked inside a
++    write transaction inherits a write lock that nobody releases, and each of
++    its own writes waits for the whole ``sqlite_timeout``.
++    """
++    cache = _cache
++    _fork_locked.clear()
++    if isinstance(cache, Cache) and cache._connection_pid == os.getpid():
++        cache._sqlite_lock.acquire()
++        _fork_locked.append(cache)
++        try:
++            cache._commit_if_needed(force=True)
++        except sqlite3.Error as e:
++            logger.debug("Cache commit before a fork failed: %s", e)
++
++
++def _release_after_fork() -> None:
++    while _fork_locked:
++        _fork_locked.pop()._sqlite_lock.release()
++
++
++_fork_locked: list[Cache] = []
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(
++        before=_commit_before_fork,
++        after_in_parent=_release_after_fork,
++        after_in_child=_release_after_fork,
++    )
+ 
+ 
+ def _cleanup_cache() -> None:

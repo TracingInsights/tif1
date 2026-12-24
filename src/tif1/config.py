@@ -211,7 +211,9 @@ class Config:
             "load_telemetry_lazy": True,
             # Cold lazy loads: after a driver's wave, the next N pending drivers
             # (laps-row order) are fetched in the background slots of the same
-            # stream; -1 fetches every pending driver, 0 turns the stream off.
+            # stream; -1 fetches every pending driver, 0 turns the stream off
+            # and also the one-lap fetches ahead of a loop over the drivers
+            # (Session._queue_lone_lookahead; other values do not change them).
             "lazy_telemetry_lookahead": 1,
             # Background requests of that stream in flight at most (they only
             # start while no foreground lap is queued).

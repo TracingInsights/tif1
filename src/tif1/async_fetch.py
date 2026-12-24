@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import os
 import random
 import sys
 import threading
@@ -133,6 +134,22 @@ _json_parse_executor = None
 _json_parse_executor_lock = threading.Lock()
 _cleanup_lock = threading.Lock()
 _async_session = None
+
+
+def _after_fork_in_child() -> None:
+    """Forget the parent's pools and downloads: their threads are not in a forked child."""
+    global _async_session, _cleanup_lock, _driver_files_lock, _executor, _executor_lock
+    global _json_parse_executor, _json_parse_executor_lock
+    _executor = _json_parse_executor = _async_session = None
+    _executor_lock = threading.Lock()
+    _json_parse_executor_lock = threading.Lock()
+    _cleanup_lock = threading.Lock()
+    _driver_files_lock = threading.Lock()
+    _driver_files.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _get_executor() -> Any:  # Returns ThreadPoolExecutor

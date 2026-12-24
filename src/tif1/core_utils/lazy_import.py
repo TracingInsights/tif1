@@ -54,6 +54,11 @@ class LazyModule(ModuleType):
         return f"<lazy module {self.__dict__['_lazy_target']!r}>"
 
 
+def _initializing(module: ModuleType) -> bool:
+    """Whether some thread is still running ``module`` (``sys.modules`` holds it from the start)."""
+    return bool(getattr(getattr(module, "__spec__", None), "_initializing", False))
+
+
 def import_promoted(target: str) -> ModuleType:
     """``importlib.import_module(target)``, the first import without young GC collections.
 
@@ -65,11 +70,12 @@ def import_promoted(target: str) -> ModuleType:
     straight to the oldest generation (:func:`suspend_gc` with ``promote``):
     fresh ``import pandas`` 424 -> 390 ms, and the young collections of the
     work that follows half as long. A module already imported is returned
-    as is.
+    as is; one that another thread is still importing is waited for, as an
+    import statement does (``sys.modules`` holds it half loaded).
     """
     module = sys.modules.get(target)
     if module is not None:
-        return module
+        return importlib.import_module(target) if _initializing(module) else module
     with suspend_gc(promote=True):
         return importlib.import_module(target)
 
@@ -83,10 +89,11 @@ def lazy_module(target: str, namespace: dict[str, Any], alias: str) -> Any:
         alias: The global name the proxy is bound to (rebound to the module).
 
     Returns:
-        The module itself when it is already imported, else a :class:`LazyModule`.
+        The module itself when it is already imported, else a :class:`LazyModule`
+        (also while another thread is importing it: the first read then waits).
     """
     module = sys.modules.get(target)
-    if module is not None:
+    if module is not None and not _initializing(module):
         return module
     return LazyModule(target, namespace, alias)
 

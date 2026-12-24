@@ -1,0 +1,11 @@
+v0 = tif1.get_session(2025, "Bahrain Grand Prix", "Race", lib="polars")
+v1 = [v0.laps.pick_laps(23).pick_drivers(d).telemetry for d in ["TSU", "DOO"]]
+
+v0 = tif1.get_session(2025, "Bahrain Grand Prix", "Race", lib="polars")
+v1 = [v0.laps.pick_laps(24).pick_drivers(d).telemetry for d in ["TSU", "DOO"]]
+
+v0 = tif1.get_session(2025, "Bahrain Grand Prix", "Race", lib="polars")
+v1 = [v0.laps.pick_laps(25).pick_drivers(d).telemetry for d in ["VER", "NOR"]]
+
+v0 = tif1.get_session(2025, "Bahrain Grand Prix", "Race", lib="polars")
+v1 = [v0.laps.pick_laps(26).pick_drivers(d).telemetry for d in ["VER", "NOR"]]

@@ -503,8 +503,8 @@ class Session:
   Session start date and time, in local time at the circuit.
 </ResponseField>
 
-<ResponseField name="event" type="Event">
-  Schedule row for the event (a `pd.Series` subclass): `RoundNumber`, `Country`, `Location`, `EventName`, `EventFormat`, session names, and dates.
+<ResponseField name="event" type="Event | PolarsEvent">
+  Schedule row for the event: `RoundNumber`, `Country`, `Location`, `EventName`, `EventFormat`, session names, and dates. On a pandas session it is an `Event` (a `pd.Series` subclass). On a polars session it is a read-only `PolarsEvent` with `datetime` dates, and its `to_pandas()` returns the `Event`. Refer to [Sessions](/concepts/sessions).
 </ResponseField>
 
 <ResponseField name="session_start_time" type="pd.Timedelta | datetime.timedelta">

@@ -612,7 +612,17 @@ print(event.Session2)  # 'Practice 2'
 # ... etc
 ```
 
-**Returns:** `Event` - Event object for the Grand Prix weekend
+**Returns:** `Event` - Event object for the Grand Prix weekend. With `lib="polars"`, a `PolarsEvent`.
+
+A `PolarsEvent` has the same labels, order, and `get_session*` methods, and reading it does not import pandas. It differs from `Event` in these points:
+
+- Dates are `datetime` objects, and a missing date is `None`.
+- It is read-only, and it is not a pandas Series. Methods such as `.loc` and `.copy()` raise an error.
+- `event == other` gives one bool for the whole event, and `if event:` is true.
+- `event.values` is a method, and a list of labels gives a `dict`.
+- `event.to_pandas()` returns the pandas `Event`.
+
+`tif1.get_event()` returns the pandas `Event` for every backend. `session.date` is a `pd.Timestamp` on both backends, so it imports pandas.
 
 ## Session Methods
 
@@ -691,7 +701,15 @@ The next read of that driver fetches the other laps of the driver in one wave. T
 - A read of the driver that the background fetch expects next (see below).
 - A read of a lap that the background fetch already holds.
 
-A session that the cache holds never fetches one lap alone.
+A loop that reads one lap of each driver can fetch the next laps ahead. The loop must follow the order of the drivers in the laps table. This is usually the order of `session.drivers`. It must read the fastest lap of each driver, or the same lap number of each driver. From the second driver, the laps of the next 2 drivers are fetched at the same time, then 4, then 8. A loop that stops early leaves up to 8 files that the code does not read.
+
+```python
+session.load()
+for driver in session.drivers:
+    car_data = session.laps.pick_drivers(driver).pick_fastest().get_car_data()
+```
+
+A session that the cache holds never fetches one lap alone from the network. Refer to the warm cache below.
 
 Later laps of that driver come from memory. `fetch_all_laps_telemetry()` fetches all the drivers that are not loaded in one batch. The frames are the same as the frames of `telemetry="eager"`. The cache contents are also the same for the drivers that were fetched. A lap that was fetched alone is the exception: it goes to the payload cache only (see [Cache and work without a network](#cache-and-work-without-a-network)).
 
@@ -702,7 +720,7 @@ fastest = session.laps.pick_drivers("VER").pick_fastest().get_telemetry()  # one
 tel = session.laps.pick_drivers("VER").telemetry  # the other VER laps in one wave
 ```
 
-When the code reads the drivers in the order of the laps table, the session fetches the next driver in the background. The config key `lazy_telemetry_lookahead` sets the number of drivers (default 1, `-1` for all, `0` for none). The background requests use only the free request slots of the current wave (`lazy_telemetry_background_requests`, default 22). The background fetch runs on a daemon thread. Pyodide has no threads, so there each driver is fetched in its own wave only.
+When the code reads the drivers in the order of the laps table, the session fetches the next driver in the background. The config key `lazy_telemetry_lookahead` sets the number of drivers (default 1, `-1` for all, `0` for none). The background requests use only the free request slots of the current wave (`lazy_telemetry_background_requests`, default 22). The value `0` also turns off the one-lap fetches ahead of a loop over the drivers. The other values do not change them. The background fetch runs on a daemon thread. Pyodide has no threads, so there each driver is fetched in its own wave only.
 
 Cold cache, 2025 Bahrain Grand Prix race, whole process:
 
@@ -721,7 +739,16 @@ The one-lap fetch, cold cache, same race, whole process:
 | `load()`, then the fastest-lap telemetry of four drivers (pandas) | 4.2 s | 1.1 s |
 | `load()`, then the fastest-lap telemetry of four drivers (polars) | 4.4 s | 1.5 s |
 
-On a warm cache, the work moves from `load()` to the first lap access. A pandas session reads each driver row on first access with either value. A polars session also does this with either value, when its frame cache holds every lap. The first two drivers read their rows alone. The third read takes the rows of all the drivers that are not read yet, in one batch. An `iterlaps()` loop reads the rows of all its drivers at once. A warm polars `load()` of a race takes 7 to 14 ms instead of 110 to 160 ms. The first lap loop then takes that time.
+On a warm cache, the work moves from `load()` to the first lap access. For `telemetry="eager"`, this is true when the frame cache holds every lap. The cache has one payload per lap, and one row per driver with the frames of all its laps:
+
+- The first read of one lap of a driver builds that lap from its payload. A loop over the fastest laps of all drivers then does not read the other laps.
+- The second lap of a driver, or a read of all its laps, reads the row of the driver.
+- On pandas, one lap comes from the row when the code has already read the row of any driver. The first lap in a row also comes from the row, because a loop over all the laps starts there.
+- On polars, one lap comes from its payload when the code reads it from a lap object, for example `lap.telemetry`.
+- On polars, the first two row reads each take one driver. The third takes the rows of all the drivers that are not read yet, in one batch. After three single laps of different drivers, the next row read is that batch.
+- On polars, an `iterlaps()` loop reads the rows of all its drivers at once.
+
+Some code reads one lap of every driver and then the other laps. It pays for the payloads and for the rows. For a race on pandas, that is about 22 ms more. A warm polars `load()` of a race takes 7 to 14 ms instead of 110 to 160 ms. The first loop over all the laps then takes that time.
 
 ##### Errors
 
@@ -1820,6 +1847,35 @@ ax2.set_xlabel("Distance (m)")
 plt.suptitle("Throttle and Brake Application - Fastest Lap")
 plt.show()
 ```
+
+## Pickling and Other Processes
+
+`pickle`, `copy.deepcopy`, and `multiprocessing` accept a `Session`, its laps, and its drivers:
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+
+import tif1
+
+
+def mean_speed(lap):
+    return lap["Driver"], float(lap.telemetry["Speed"].mean())
+
+
+if __name__ == "__main__":
+    session = tif1.get_session(2025, "Bahrain Grand Prix", "Race")
+    session.load()
+    fastest = [session.laps.pick_drivers(d).pick_fastest() for d in ("VER", "NOR")]
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        for driver, speed in pool.map(mean_speed, fastest):
+            print(driver, round(speed, 1))
+```
+
+- Each pickled object brings its session with the laps table. For a race, that is 0.4 to 0.5 MB, also for one lap. For many laps, send the `Session` one time with a list of lap numbers.
+- The pickle holds no telemetry. The other process reads the telemetry from the same cache directory, or fetches it. With `enable_cache=False`, it always fetches the telemetry.
+- When the cache does not hold the telemetry, the other process fetches it lap by lap. Call `load()` there to fetch the laps of a driver in one wave.
+- On polars, a pickled `session.laps`, `results`, or telemetry frame loses its session. The telemetry of its laps is then empty. Send the `Session`, a `PolarsLap`, or a `PolarsDriver` instead.
+- Color and name overrides from `tif1.plotting` stay in the process that made them.
 
 ## Troubleshooting
 

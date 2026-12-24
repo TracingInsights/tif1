@@ -18,6 +18,7 @@ releases and pre-releases of the packages named here.
 
 from __future__ import annotations
 
+import importlib
 import importlib.machinery
 import importlib.metadata
 import importlib.util
@@ -35,7 +36,7 @@ import pytest
 
 from tif1 import cache as cache_mod
 from tif1 import models, ocsp_cache
-from tif1.core_utils import frame_codec, pandas_blocks
+from tif1.core_utils import frame_codec, lazy_import, pandas_blocks
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -69,6 +70,7 @@ SEAMS: tuple[Seam, ...] = (
             "pandas.core.internals.BlockManager, blocks.new_block and the block classes, "
             "pandas._libs.internals.BlockPlacement, construction.ensure_wrapped_if_datetimelike, "
             "DataFrame._from_mgr, IntegerArray/TimedeltaArray/DatetimeArray._simple_new, "
+            "IntegerArray._data/._mask (also models.py), "
             "DataFrame._from_arrays"
         ),
         fallback=(
@@ -179,6 +181,15 @@ SEAMS: tuple[Seam, ...] = (
         fallback="atexit.register: queued reads and requests finish before the process exits",
         test="test_threading_register_atexit",
     ),
+    Seam(
+        name="module-spec-initializing",
+        package="python",
+        verified="3.11-3.15",
+        where="core_utils/lazy_import._initializing (Nemea NF2)",
+        surface="ModuleSpec._initializing, true while a thread still runs the module",
+        fallback="a module that another thread is importing counts as loaded: AttributeError",
+        test="test_module_spec_initializing",
+    ),
 )
 
 
@@ -259,6 +270,7 @@ def test_pandas_direct_blocks():
     assert pandas_blocks._DIRECT_BLOCK_CLASSES_OK, f"block classes/_simple_new drifted ({note})"
     assert pandas_blocks._probe_direct_blocks(), f"direct block route != public route ({note})"
     arrays, columns = _typed_arrays()
+    assert (list(arrays[4]._data), list(arrays[4]._mask)) == ([7, 8, 8], [False] * 3), note
     direct = pandas_blocks._direct_frame_from_columns(arrays, columns, 3)
     public = pandas_blocks._frame_from_arrays(arrays, columns, 3)
     pd.testing.assert_frame_equal(direct, public)
@@ -496,3 +508,13 @@ def test_threading_register_atexit():
         "threading._register_atexit(release.set)\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+def test_module_spec_initializing(tmp_path, monkeypatch):
+    source = "SEEN = __spec__._initializing\n"
+    (tmp_path / "seam_initializing.py").write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module("seam_initializing")
+    sys.modules.pop("seam_initializing", None)
+    assert module.SEEN is True, _note("python")
+    assert not lazy_import._initializing(module), _note("python")

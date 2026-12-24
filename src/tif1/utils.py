@@ -1,14 +1,40 @@
-"""Utility functions for tif1, compatible with fastf1.utils."""
+"""Utility functions for tif1, compatible with fastf1.utils.
+
+Importing the module loads neither pandas nor numpy (Nemea NM6): the helpers
+that return pandas objects import them on their first call.
+"""
+
+from __future__ import annotations
 
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
-import numpy as np
-import pandas as pd
+from .core_utils.lazy_import import (
+    is_pandas_frame,
+    lazy_module,
+    lazy_pattern,
+)
+
+if TYPE_CHECKING:
+    import numpy as np
+    import pandas as pd
+else:
+    np = lazy_module("numpy", globals(), "np")
+    pd = lazy_module("pandas", globals(), "pd")
+
+#: ISO dates that ``pd.Timestamp`` and ``pd.to_datetime`` read alike. Not here, because
+#: they differ: a lower-case ``z`` and offset minutes above 59.
+_ISO_DATE = lazy_pattern(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-][0-9]{2}:[0-5][0-9])?)?",
+    globals(),
+    "_ISO_DATE",
+)
 
 
 def _lap_car_data(lap) -> pd.DataFrame:
     """Telemetry frame for a Lap series, a Driver lap, or a frame passed directly."""
-    if isinstance(lap, pd.DataFrame):
+    if is_pandas_frame(lap):
         tel = lap
     elif hasattr(lap, "get_car_data"):
         tel = lap.get_car_data()
@@ -16,10 +42,12 @@ def _lap_car_data(lap) -> pd.DataFrame:
         tel = lap.get_telemetry()
     else:
         tel = getattr(lap, "telemetry", None)
+        if tel is None and hasattr(lap, "to_pandas") and hasattr(lap, "columns"):
+            tel = lap  # a polars telemetry frame
     if tel is None:
         return pd.DataFrame()
-    if not isinstance(tel, pd.DataFrame) and hasattr(tel, "to_pandas"):
-        tel = tel.to_pandas()  # polars backend
+    if not is_pandas_frame(tel) and hasattr(tel, "to_pandas"):
+        tel = tel.to_pandas()
     if "Distance" not in tel.columns and "Speed" in tel.columns:
         from .models import Telemetry
 
@@ -99,6 +127,11 @@ def to_timedelta(x):
 
 def to_datetime(x):
     """Convert string to datetime."""
+    if type(x) is str and _ISO_DATE.fullmatch(x):
+        try:
+            return pd.Timestamp(x)  # ~1 us; to_datetime converts an array of one, ~300 us
+        except ValueError:
+            pass  # not a date (month 13, ...): to_datetime raises its own error
     return pd.to_datetime(x)
 
 
