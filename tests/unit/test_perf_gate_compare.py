@@ -190,7 +190,7 @@ def test_committed_fixture_files_are_consistent() -> None:
 
 
 def test_write_outputs_round_trip(tmp_path: Path, monkeypatch) -> None:
-    import orjson
+    import meteorjson as orjson
 
     monkeypatch.setattr(gate, "FIXTURE_DIR", tmp_path)
     monkeypatch.setattr(gate, "BASELINE", tmp_path / "baseline.json")

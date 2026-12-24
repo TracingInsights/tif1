@@ -7,6 +7,20 @@ The project uses semantic versioning. Release dates are listed in `YYYY-MM-DD` f
 
 ## [Unreleased]
 
+### Security
+
+- tif1 now reads and writes JSON with `meteorjson` instead of `orjson`.
+  orjson 3.13.0, the newest version, has published faults without a fix
+  (CVE-2026-120506, CVE-2026-111186, CVE-2026-111182, CVE-2026-111189 and
+  CERT VU#691395): some data makes it write past the end of its buffer or
+  return a wrong key. meteorjson is Trail of Bits' patched fork with the same
+  functions and the same output, so frames and cache files do not change.
+  Ordinary F1 data was not found to trigger the faults, but tif1 also reads
+  files from public servers. The browser build (Pyodide) keeps the orjson that
+  Pyodide ships.
+- tif1 no longer installs orjson. A script that uses `import orjson` itself
+  must now install it, or use `import meteorjson as orjson`.
+
 ### Performance — Gortyn series (2026-11-03)
 
 - Lap selections on a polars session no longer import numpy. Every `pick_*`

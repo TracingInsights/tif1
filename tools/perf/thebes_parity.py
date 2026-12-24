@@ -72,7 +72,7 @@ def _polars_fingerprint(df) -> tuple:
 
 
 def _work(item: tuple[tuple, bytes]) -> tuple[tuple, tuple]:
-    import orjson
+    import meteorjson as orjson
 
     from tif1.core_utils.helpers import _create_telemetry_df
 

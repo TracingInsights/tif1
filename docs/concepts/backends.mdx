@@ -70,7 +70,7 @@ graph TB
 The backend abstraction layer in tif1 handles the complexity of supporting multiple DataFrame libraries. `get_session()` loads no data. When code reads session attributes such as `.laps` or `.weather`, tif1 runs these steps internally.
 
 1. **Fetches data** from the CDN or cache (backend-agnostic)
-2. **Parses JSON** using orjson (backend-agnostic)
+2. **Parses JSON** using meteorjson (backend-agnostic)
 3. **Constructs DataFrames** using the specified backend
 4. **Applies transformations** (column renaming, type casting) using backend-specific code
 5. **Returns typed objects** with the appropriate DataFrame type

@@ -47,7 +47,7 @@ import time
 from pathlib import Path
 from urllib.parse import unquote
 
-import orjson
+import meteorjson as orjson
 
 from tif1.cache import _decode_sqlite_value
 from tif1.core_utils.ergast_results import ergast_endpoint

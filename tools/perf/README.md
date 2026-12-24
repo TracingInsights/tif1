@@ -23,6 +23,8 @@ Run them from the repo root. Reports and numbers of a round are in `.agents/perf
 
 ## Nemea round (2026-12-24)
 
+- `json_codec_ab.py`: compares two JSON libraries that have the interface of orjson on the perf fixture:
+  equal answers first, then speed. Both must be installed; `--check` skips the timing.
 - `box_run.py`: runs a timing or a check on the instabox sandbox instead of the laptop, one timing at a
   time or two checks side by side. The docstring has the usage and the pitfalls.
 - `nemea_floor.py`: the hard minimum of each script (start Python, import the library, read and decompress

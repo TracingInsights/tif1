@@ -21,7 +21,7 @@ import sys
 CHILD = r"""
 import gc, pickle, sys, time
 sys.path.insert(0, sys.argv[1])
-import orjson
+import meteorjson as orjson
 from tif1.core_utils.helpers import _create_telemetry_df
 corpus = pickle.load(open(sys.argv[2], "rb"))
 if "refs" in corpus:

@@ -35,7 +35,7 @@ os.environ.setdefault("TIF1_VALIDATE_DATA", "true")
 os.environ.setdefault("TIF1_VALIDATE_LAP_TIMES", "true")
 os.environ.setdefault("TIF1_VALIDATE_TELEMETRY", "true")
 
-import orjson
+import meteorjson as orjson
 
 DRIVER_CODES = [
     "VER",

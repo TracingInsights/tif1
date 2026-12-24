@@ -54,7 +54,7 @@ Performance is not just a feature—it is the core reason `tif1` exists. Every c
 
 - **Opt-in Polars Backend**: Polars is installed with `tif1`. The Polars backend serves large datasets, for example multiple seasons and comparative analysis. Polars is a columnar library built for fast, memory-efficient DataFrame operations. The backend is lazy-loaded and can be switched at runtime.
 
-- **Optimized JSON Parsing**: `tif1` uses `orjson` (written in Rust) instead of Python's stdlib `json`. `orjson` parses JSON faster than the stdlib. The speed matters when processing megabytes of telemetry data.
+- **Optimized JSON Parsing**: `tif1` uses `meteorjson` (written in Rust) instead of Python's stdlib `json`. `meteorjson` parses JSON faster than the stdlib. The speed matters when processing megabytes of telemetry data.
 
 - **Connection Pooling**: HTTP sessions use connection pooling to reuse TCP connections across requests. This avoids a new TCP and TLS handshake for each request.
 
@@ -220,7 +220,7 @@ print(f"Fastest lap: {fastest['LapTimeSeconds']:.3f}s by {fastest['Driver']}")  
    - Falls back to alternative CDN sources if primary fails
 
 6. **JSON Parsing**
-   - Parses JSON responses using `orjson` (Rust-based)
+   - Parses JSON responses using `meteorjson` (Rust-based)
    - Checks that each payload is a JSON object
    - Raises `InvalidDataError` if data is corrupted or malformed
    - Extracts nested data structures (lap arrays, telemetry points, etc.)

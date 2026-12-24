@@ -11,7 +11,7 @@ import asyncio
 import time
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from tif1 import async_fetch, core, first_wave, session_bundle

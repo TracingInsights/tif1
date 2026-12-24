@@ -270,7 +270,7 @@ def _tls_files(workdir: Path) -> tuple[Path, Path]:
 
 def _cache_files(cache_dir: str) -> dict[str, bytes]:
     """jsDelivr path -> body of every session JSON file and Stats file of a tif1 cache."""
-    import orjson
+    import meteorjson as orjson
 
     from tif1.cache import _decode_sqlite_value
 

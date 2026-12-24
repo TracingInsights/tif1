@@ -19,7 +19,7 @@ File layout (little-endian)::
     magic   8 bytes  b"TIF1TEL\\x02" (the last byte is the format version)
     raw     u64      size of the decompressed body
     body    zstd frame of:
-        u32 header length | header (orjson) | padding to 8 | buffers (8-aligned)
+        u32 header length | header (JSON) | padding to 8 | buffers (8-aligned)
 
 The header lists the laps (number, sample count, key order, the values kept
 as JSON, the ``DriverAhead`` categories) and one entry per (channel, dtype)
@@ -82,7 +82,6 @@ import sys
 from typing import Any
 
 import numpy as np
-import orjson
 
 from . import json_utils as _json_utils
 from .constants import (
@@ -92,6 +91,7 @@ from .constants import (
     columnar_file_name,
     columnar_file_path,
 )
+from .json_codec import codec
 from .json_utils import DictionaryChannel
 
 FORMAT_VERSION = COLUMNAR_FORMAT_VERSION
@@ -1082,7 +1082,7 @@ def encode_driver_file(laps: dict[int, dict[str, Any]], *, level: int = 19) -> b
         column_entries.append(descriptor)
     header["columns"] = column_entries
 
-    head_bytes = orjson.dumps(header)
+    head_bytes = codec.dumps(header)
     head = _HEADER_SIZE.pack(len(head_bytes)) + head_bytes
     head += b"\0" * (-len(head) % 8)
     raw = head + b"".join(body.chunks)
@@ -1351,7 +1351,7 @@ def decode_driver_file(blob: bytes | bytearray | memoryview) -> dict[int, dict[s
             pass  # a layout the native decoder does not take: the decoder below decides
     try:
         (header_len,) = _HEADER_SIZE.unpack_from(body, 0)
-        header = orjson.loads(bytes(body[_HEADER_SIZE.size : _HEADER_SIZE.size + header_len]))
+        header = codec.loads(bytes(body[_HEADER_SIZE.size : _HEADER_SIZE.size + header_len]))
         start = _HEADER_SIZE.size + header_len
         start += -start % 8
         buffers = body[start:]

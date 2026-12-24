@@ -23,6 +23,9 @@ Pitfalls: 4 cores and 8 GB there, so pools are smaller than on a laptop with 32 
 plan has one sandbox, shared with other projects: never touch anything outside `/data/home/nemea`. No
 secrets go there. The sandbox pauses when idle: `instabox resume $TIF1_BOX`.
 Set `TIF1_BOX` to the name of the sandbox.
+
+The command starts with `TIF1_OFFLINE_MODE=true` and the warm cache in `TIF1_CACHE_DIR`. The unit and
+integration suites need the defaults: begin their command with `unset TIF1_CACHE_DIR TIF1_OFFLINE_MODE`.
 """
 
 import argparse

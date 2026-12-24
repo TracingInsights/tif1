@@ -121,7 +121,7 @@ def cold_delta_path(lib: str) -> Path:
 
 def expected_digest(lib: str, kind: str) -> dict[str, Any]:
     """The committed digest of one backend and read path."""
-    import orjson
+    import meteorjson as orjson
 
     digest = orjson.loads(parity_path(lib).read_bytes())
     if kind == "cold":
@@ -135,7 +135,7 @@ def expected_digest(lib: str, kind: str) -> dict[str, Any]:
 
 def _dump_digest(digest: dict[str, Any]) -> bytes:
     """One surface per line: a changed surface is a one-line diff."""
-    import orjson
+    import meteorjson as orjson
 
     if not digest:
         return b"{}\n"
@@ -151,7 +151,7 @@ def _dump_digest(digest: dict[str, Any]) -> bytes:
 
 def read_bundle(path: Path = BUNDLE) -> tuple[dict[str, Any], memoryview]:
     """Return the bundle manifest and the payload area its offsets point into."""
-    import orjson
+    import meteorjson as orjson
 
     raw = lzma.decompress(path.read_bytes())
     (head_len,) = struct.unpack_from("<Q", raw, 0)
@@ -161,7 +161,7 @@ def read_bundle(path: Path = BUNDLE) -> tuple[dict[str, Any], memoryview]:
 
 def _seed(cache_dir: Path) -> None:
     """Child: write the bundle's payloads into a new cache at ``cache_dir``."""
-    import orjson
+    import meteorjson as orjson
 
     from tif1.cache import Cache
 
@@ -544,7 +544,7 @@ def run_gate(
     (its best time can only drop): one descheduled run must not fail the
     gate, a real regression is slow on every run.
     """
-    import orjson
+    import meteorjson as orjson
 
     t0 = time.perf_counter()
     run = GateRun()
@@ -753,7 +753,7 @@ def baseline_document(run: GateRun, reps: int) -> dict[str, Any]:
 
 def load_baseline(path: Path | None = None) -> dict[str, Any]:
     """The committed baseline (``{lib: {workload: {phase: {"min", "median"}}}}``)."""
-    import orjson
+    import meteorjson as orjson
 
     return orjson.loads((path or BASELINE).read_bytes())["phases"]
 
@@ -764,7 +764,7 @@ def write_outputs(run: GateRun, reps: int) -> None:
     The workloads ``run`` measured replace their baseline entries; the others
     (a run restricted with ``--libs``/``--workloads``) are kept.
     """
-    import orjson
+    import meteorjson as orjson
 
     opts = orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS
     document = baseline_document(run, reps)
@@ -805,7 +805,7 @@ def main() -> None:
     if args.reps is None:
         args.reps = BASELINE_REPS if args.write_baseline else DEFAULT_REPS
 
-    import orjson
+    import meteorjson as orjson
 
     if args.seed:
         _seed(args.seed)

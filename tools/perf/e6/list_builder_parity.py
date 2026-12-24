@@ -13,7 +13,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-import orjson
+import meteorjson as orjson
 from polars.testing import assert_frame_equal
 
 from tif1.cache import _decode_sqlite_value

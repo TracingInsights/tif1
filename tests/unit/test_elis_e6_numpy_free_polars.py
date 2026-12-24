@@ -15,8 +15,8 @@ import io
 import math
 import sys
 
+import meteorjson as orjson
 import numpy as np
-import orjson
 import polars as pl
 import pytest
 from polars.testing import assert_frame_equal

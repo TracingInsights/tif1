@@ -16,7 +16,7 @@ import importlib.metadata
 import sys
 import urllib.request
 
-import orjson
+import meteorjson as orjson
 from packaging.version import InvalidVersion, Version
 
 #: Distributions whose private API tif1 relies on (see tests/unit/test_private_seams.py).

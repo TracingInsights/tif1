@@ -1,4 +1,4 @@
-"""JSON utilities with accelerated orjson codec."""
+"""JSON utilities with the accelerated codec of ``json_codec``."""
 
 from __future__ import annotations
 
@@ -9,9 +9,8 @@ import sys
 from collections.abc import Iterator
 from typing import Any, Protocol, cast
 
-import orjson
-
 from .constants import DICTIONARY_TELEMETRY_PAYLOAD_KEYS, NUMERIC_TELEMETRY_PAYLOAD_KEYS
+from .json_codec import codec
 
 
 class DictionaryChannel:
@@ -67,16 +66,16 @@ def _json_default(obj: Any) -> Any:
 
 
 class _OrjsonModule(Protocol):
-    """Protocol for optional orjson module methods used by tif1."""
+    """The part of the orjson interface that tif1 uses."""
 
     def loads(self, obj: str | bytes | bytearray) -> Any: ...
     def dumps(self, obj: Any) -> bytes: ...
 
 
-_ORJSON: _OrjsonModule = cast(_OrjsonModule, orjson)
+_ORJSON: _OrjsonModule = cast(_OrjsonModule, codec)
 # Telemetry payloads decoded by the native accelerator carry numpy arrays;
 # orjson serializes them natively (shortest round-trip float repr).
-_DUMPS_OPTIONS = orjson.OPT_SERIALIZE_NUMPY
+_DUMPS_OPTIONS = codec.OPT_SERIALIZE_NUMPY
 
 # Thebes TH4: optional Rust decoder (``tif1-native``). It parses one
 # telemetry payload straight into typed numpy arrays with the GIL released,
@@ -236,7 +235,7 @@ def decode_one_telemetry_payload(payload: str | bytes | bytearray | memoryview) 
 def json_dumps(data: Any) -> str:
     """Serialize JSON payload with accelerated lib."""
     try:
-        return orjson.dumps(data, default=_json_default, option=_DUMPS_OPTIONS).decode("utf-8")
+        return codec.dumps(data, default=_json_default, option=_DUMPS_OPTIONS).decode("utf-8")
     except Exception:
         # Same compact shape as orjson so callers see one format.
         return json.dumps(data, separators=(",", ":"), default=_json_default)
@@ -249,7 +248,7 @@ def json_dumps_bytes(data: Any) -> bytes:
     ``json_dumps(...).encode()`` pays on every cache write.
     """
     try:
-        blob = orjson.dumps(data, default=_json_default, option=_DUMPS_OPTIONS)
+        blob = codec.dumps(data, default=_json_default, option=_DUMPS_OPTIONS)
         return blob if isinstance(blob, bytes) else blob.encode("utf-8")
     except Exception:
         return json.dumps(data, separators=(",", ":"), default=_json_default).encode("utf-8")

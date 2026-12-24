@@ -10,7 +10,7 @@ import types
 from enum import Enum
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from tif1 import http_session, ocsp_cache
