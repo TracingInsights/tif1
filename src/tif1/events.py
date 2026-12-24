@@ -15,11 +15,10 @@ from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
-import orjson
-
 from .cache import get_cache
 from .config import get_config
 from .core_utils.constants import EVENT_NAME_ALIASES, F1_API_FIRST_YEAR, MIN_YEAR
+from .core_utils.json_codec import codec
 from .core_utils.lazy_import import lazy_pattern
 from .core_utils.runtime import THREADS_AVAILABLE, renew_locks_after_fork
 from .exceptions import (
@@ -299,7 +298,7 @@ def _load_vendored_f1schedule_year(year: int) -> dict[str, Any] | None:
     """
     name = f"schedule_{year}.json"
     try:
-        raw_year = orjson.loads(_vendored_schedule_bytes(f"f1schedule/{name}"))
+        raw_year = codec.loads(_vendored_schedule_bytes(f"f1schedule/{name}"))
     except OSError:
         return None
     if not isinstance(raw_year, dict):
@@ -646,7 +645,7 @@ def _load_vendored_ergast_year(year: int) -> list[dict[str, Any]] | None:
         return _ergast_vendored_years[year]
     races: list[dict[str, Any]] | None = None
     try:
-        payload = orjson.loads(_vendored_schedule_bytes(f"ergast/schedule_{year}.json"))
+        payload = codec.loads(_vendored_schedule_bytes(f"ergast/schedule_{year}.json"))
         candidate = payload.get("races") if isinstance(payload, dict) else None
         if isinstance(candidate, list):
             races = candidate

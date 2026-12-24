@@ -24,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
-import orjson
+import meteorjson as orjson
 
 
 def _run(

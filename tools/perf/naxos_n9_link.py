@@ -94,7 +94,7 @@ def main() -> None:
     paths = Path(args.paths).read_text(encoding="utf-8").split()
     if args.limit:
         paths = paths[: args.limit]
-    import orjson
+    import meteorjson as orjson
 
     for _ in range(args.reps):
         res = run(paths, BASES[args.cdn], args.mode, args.parallel)

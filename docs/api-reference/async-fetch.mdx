@@ -990,7 +990,7 @@ data = asyncio.run(fetch_json_async(
 </Accordion>
 
 <Accordion title="JSON Parsing Strategy">
-  JSON parsing is offloaded to a thread pool executor to avoid blocking the async event loop. A process pool is optional for non-telemetry data. The system uses `orjson` for parsing and can parse multiple responses in parallel. Telemetry payloads always use thread-based parsing to avoid cross-process IPC overhead.
+  JSON parsing is offloaded to a thread pool executor to avoid blocking the async event loop. A process pool is optional for non-telemetry data. The system uses `meteorjson` for parsing and can parse multiple responses in parallel. Telemetry payloads always use thread-based parsing to avoid cross-process IPC overhead.
 </Accordion>
 
 <Accordion title="Rate Limiting">

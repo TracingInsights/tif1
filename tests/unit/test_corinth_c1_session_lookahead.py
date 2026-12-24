@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from tif1 import core, first_wave, payload_loader, session_lookahead

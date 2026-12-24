@@ -10,7 +10,7 @@ Split the staged tree into these commits, in order:
    - `tools/perf/elis_e4_alltel_probe.py`, `tools/perf/elis_e4_ceiling.py`,
      `tools/perf/elis_e4_decode_speed.py`, `tools/perf/elis_e4_warm_ab.py`
    - `.agents/perf-elis/E4.md`, `.agents/perf-elis/E4_*.json`,
-     `.agents/perf-elis/E4_venv_requirements.txt`
+     `.agents/perf-elis/E4_venv_versions.lst`
 
 2. `perf(gortyn-G1): A/B harness with a wheel overlay, fault and blob-read probes`
    - `tools/perf/gortyn_g1_warm_ab.py`, `tools/perf/gortyn_g1_fault_probe.py`,

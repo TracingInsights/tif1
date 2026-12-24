@@ -40,7 +40,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
-import orjson
+import meteorjson as orjson
 
 REPO = Path(__file__).resolve().parents[2]
 BUNDLE = REPO / "tests" / "fixtures" / "perf" / "payloads.bin.xz"

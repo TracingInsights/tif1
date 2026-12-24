@@ -61,7 +61,7 @@ def _io() -> dict[str, int]:
 def _child(workload: str, lib: str, trace_path: str) -> None:
     import atexit
 
-    import orjson
+    import meteorjson as orjson
 
     t0 = time.perf_counter()
 
@@ -264,7 +264,7 @@ def main() -> None:
     if args.child:
         _child(args.child, args.lib, args.trace)
         return
-    import orjson
+    import meteorjson as orjson
 
     if args.control_src:
         arms = []

@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from tif1 import async_fetch, first_wave, http_session, payload_loader

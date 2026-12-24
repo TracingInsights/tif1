@@ -37,7 +37,7 @@ def main() -> None:
         (session.year, session.gp, session.session),
     ).fetchall()
     dec = zstandard.ZstdDecompressor()
-    import orjson
+    import meteorjson as orjson
 
     raws = [(r["driver"], int(r["lap"]), orjson.loads(dec.decompress(r["data"]))) for r in rows]
     print(f"payloads: {len(raws)}")

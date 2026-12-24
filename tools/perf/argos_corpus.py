@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-import orjson
+import meteorjson as orjson
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 

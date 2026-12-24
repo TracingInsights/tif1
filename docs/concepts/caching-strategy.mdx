@@ -63,7 +63,7 @@ The SQLite `Cache` object fronts its database with four `LRUCache` instances. `L
 | Parsed JSON LRU | Parsed payload objects | 128 | fixed (`_PARSED_CACHE_MAX_ITEMS`) |
 | Parsed telemetry LRU | Parsed telemetry objects | 256 | fixed (`_PARSED_TELEMETRY_CACHE_MAX_ITEMS`) |
 
-Reads on the hot path do not take a lock. A hit in a parsed tier skips the orjson parse completely.
+Reads on the hot path do not take a lock. A hit in a parsed tier skips the meteorjson parse completely.
 
 ### SQLite payload tables
 
@@ -170,7 +170,7 @@ clear_lap_cache()  # empties both backend lap caches
 
 ### Payload rows
 
-Payload rows hold orjson-encoded bytes. A row of 4096 bytes or more (`_SQLITE_COMPRESS_MIN_BYTES`) is compressed with zstd at level 1 (`_ZSTD_LEVEL`). Smaller rows are stored as plain `TEXT`. Legacy zlib rows stay readable because zstd frames carry a 4-byte magic prefix.
+Payload rows hold meteorjson-encoded bytes. A row of 4096 bytes or more (`_SQLITE_COMPRESS_MIN_BYTES`) is compressed with zstd at level 1 (`_ZSTD_LEVEL`). Smaller rows are stored as plain `TEXT`. Legacy zlib rows stay readable because zstd frames carry a 4-byte magic prefix.
 
 The zstd binding depends on the interpreter:
 

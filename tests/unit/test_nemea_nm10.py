@@ -13,7 +13,7 @@ import threading
 from collections import Counter
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pandas as pd
 import pytest
 

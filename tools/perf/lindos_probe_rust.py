@@ -8,8 +8,8 @@ import time
 
 os.environ["TIF1_CACHE_DIR"] = "/tmp/tif1-w5"
 
+import meteorjson as orjson
 import numpy as np
-import orjson
 import pandas as pd
 import zstandard
 from telparse import parse_columns

@@ -85,7 +85,7 @@ def _gate_module() -> Any:
 @pytest.fixture(scope="module")
 def seeded_dir(tmp_path_factory):
     """A cache with the race's session files and the first laps of VER."""
-    import orjson
+    import meteorjson as orjson
 
     manifest, area = _gate_module().read_bundle()
     directory = tmp_path_factory.mktemp("nm12_cache")

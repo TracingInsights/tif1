@@ -8,7 +8,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import orjson
+import meteorjson as orjson
 
 
 def main() -> None:

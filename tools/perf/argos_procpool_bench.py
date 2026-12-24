@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 
 def _build_many(chunk: list[tuple[str, int, bytes]]) -> bytes:
-    import orjson
+    import meteorjson as orjson
 
     from tif1.core_utils.helpers import _create_telemetry_df
 
@@ -47,7 +47,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, nargs="+", default=[4, 8])
     parser.add_argument("--reps", type=int, default=3)
     args = parser.parse_args()
-    import orjson
+    import meteorjson as orjson
 
     from tif1.core_utils.helpers import _create_telemetry_df
 

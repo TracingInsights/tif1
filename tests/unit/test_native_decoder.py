@@ -15,8 +15,8 @@ import pickle
 import subprocess
 import sys
 
+import meteorjson as orjson
 import numpy as np
-import orjson
 import pandas as pd
 import pytest
 

@@ -31,7 +31,7 @@ import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-import orjson
+from .json_codec import codec
 
 MAGIC = b"TIF1SES\x01"
 FORMAT_VERSION = 1
@@ -101,7 +101,7 @@ def encode_bundle(
     if len(set(names)) != len(names) or set(names) & set(missing):
         raise SessionBundleError("duplicate member names")
     bodies = [bytes(entries[name]) for name in names]
-    head = orjson.dumps(
+    head = codec.dumps(
         {
             "format": FORMAT_VERSION,
             "built_at": float(built_at),
@@ -137,7 +137,7 @@ def decode_bundle(blob: bytes | bytearray | memoryview) -> SessionBundle:
     (head_size,) = _HEAD_SIZE.unpack_from(raw, 0)
     start = _HEAD_SIZE.size + head_size
     try:
-        head = orjson.loads(raw[_HEAD_SIZE.size : start])
+        head = codec.loads(raw[_HEAD_SIZE.size : start])
         if head["format"] != FORMAT_VERSION:
             raise SessionBundleError(f"unsupported bundle format {head['format']!r}")
         built_at = float(head["built_at"])
@@ -145,7 +145,7 @@ def decode_bundle(blob: bytes | bytearray | memoryview) -> SessionBundle:
         absent = frozenset(str(name) for name in head.get("absent", ()))
     except SessionBundleError:
         raise
-    except (orjson.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+    except (codec.JSONDecodeError, KeyError, TypeError, ValueError) as e:
         raise SessionBundleError(f"bad bundle head: {e}") from e
     if start + sum(size for _, size in listed) != raw_size or any(s < 0 for _, s in listed):
         raise SessionBundleError("bundle entry sizes do not match its body")

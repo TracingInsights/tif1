@@ -328,7 +328,7 @@ Stores JSON-serializable data in the cache with the specified key. Updates the b
 - `key` (str): Cache key in the format `"{year}/{gp}/{session}/{path}"`
 - `data` (Any): JSON-serializable data to cache (dict, list, str, int, float, bool, None)
 
-**Serialization:** Data is serialized with `orjson` for performance. Ensure that the data contains only JSON-compatible types.
+**Serialization:** Data is serialized with `meteorjson` for performance. Ensure that the data contains only JSON-compatible types.
 
 **Compression:** Serialized rows of 4096 bytes or more are compressed at the SQLite boundary with zstd level 1. Without a zstd binding, zlib level 3 is used. The in-memory LRU keeps the plain bytes.
 
@@ -507,7 +507,7 @@ Stores telemetry data for a specific driver's lap in the telemetry blob LRU and 
 - `lap` (int): Lap number
 - `data` (Any): Telemetry data structure to cache
 
-**Serialization:** Data is serialized using `orjson` before storage.
+**Serialization:** Data is serialized using `meteorjson` before storage.
 
 **Compression:** Serialized rows of 4096 bytes or more are compressed at the SQLite boundary (zstd level 1), as for `set()`.
 

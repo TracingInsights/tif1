@@ -61,7 +61,9 @@ dependencies = [
     "scipy>=1.18.1,<2; python_version >= '3.15' and sys_platform != 'emscripten'",
     "scipy>=1,<2; sys_platform == 'emscripten'",
     "timple==0.1.8",
-    "orjson>=3.13.0,<4; sys_platform != 'emscripten'",
+    # orjson 3.13.0 has unfixed memory faults; meteorjson is its patched fork
+    # (core_utils/json_codec.py). Pyodide ships orjson only.
+    "meteorjson>=3.13.0,<4; sys_platform != 'emscripten'",
     "orjson>=3,<4; sys_platform == 'emscripten'",
     "rapidfuzz>=3.14.7,<4; sys_platform != 'emscripten'",
     "polars>=2.2.0,<3; sys_platform != 'emscripten'",

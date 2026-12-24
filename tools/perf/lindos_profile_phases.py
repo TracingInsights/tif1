@@ -17,7 +17,7 @@ from pathlib import Path
 WARM = os.environ.get("TIF1_WARM_CACHE_DIR", "/tmp/tif1-warm-cache")
 os.environ["TIF1_CACHE_DIR"] = WARM
 
-import orjson  # noqa: E402
+import meteorjson as orjson  # noqa: E402
 import zstandard  # noqa: E402
 
 import tif1  # noqa: E402

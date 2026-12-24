@@ -1812,7 +1812,7 @@ The `tif1.utils` module is a compatibility layer for code ported from `fastf1.ut
 
 - **Session loading** builds the time columns with vectorized pandas or Polars code, not with `to_timedelta` or `to_datetime`
 - **Charts** such as `tif1.plot_lap_delta()` compute their own values and do not call `delta_time`
-- **Payload parsing** reads JSON with `orjson` and does not use `recursive_dict_get`
+- **Payload parsing** reads JSON with `meteorjson` and does not use `recursive_dict_get`
 
 Call the utilities directly in analysis code:
 

@@ -1575,8 +1575,8 @@ The schedule validation system is a foundational component that enables reliable
 # Internal flow (simplified)
 def _load_vendored_f1schedule_year(year):
     """Load, convert and validate one packaged season (only the requested one)."""
-    # 1. Read schedule_{year}.json with orjson
-    raw_year = orjson.loads(read_packaged_file(f"schedule_{year}.json"))
+    # 1. Read schedule_{year}.json with meteorjson
+    raw_year = meteorjson.loads(read_packaged_file(f"schedule_{year}.json"))
 
     # 2. Convert to the schedule payload shape
     converted = _convert_f1schedule_year(raw_year, year)

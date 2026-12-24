@@ -36,7 +36,7 @@ class CountingCache:
 
 
 def make_session(payload):
-    import orjson
+    import meteorjson as orjson
 
     class _Resp:
         status_code = 200

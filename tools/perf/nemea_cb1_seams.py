@@ -850,7 +850,7 @@ def copies() -> dict[str, Any]:
 @scenario
 def cold() -> dict[str, Any]:
     """An empty folder is filled by a cold loop (files from memory), then a second session loads."""
-    import orjson
+    import meteorjson as orjson
 
     from tif1 import async_fetch, core, first_wave, payload_loader
     from tif1.cache import _decode_sqlite_value, clear_lap_cache, get_cache

@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import meteorjson as orjson
 import numpy as np
-import orjson
 import pandas as pd
 import polars as pl
 import pytest

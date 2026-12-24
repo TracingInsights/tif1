@@ -32,8 +32,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+import meteorjson as orjson
 import numpy as np
-import orjson
 
 from tif1.cache import _decode_sqlite_value
 from tif1.core_utils.columnar_telemetry import decode_driver_file, encode_driver_file
