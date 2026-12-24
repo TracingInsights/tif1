@@ -85,6 +85,11 @@ _NOT_ON_THE_WARM_STARTUP_PATH = (
 )
 
 
+def _imported_by(chain: list[str] | None, package: str) -> bool:
+    """True when the nearest importer in an ``ImportTrace`` chain is a file of ``package``."""
+    return bool(chain) and package in Path(chain[0].rpartition(":")[0]).parts
+
+
 def test_warm_pandas_get_session_imports_only_what_it_uses(tmp_path):
     package_root = str(Path(tif1.__file__).resolve().parent.parent)
     env = dict(os.environ)
@@ -115,8 +120,16 @@ def test_warm_pandas_get_session_imports_only_what_it_uses(tmp_path):
     assert report["pandas"] is True
     assert report["models"] is True
     added = set(report["added"])
-    unwanted = sorted(name for name in _NOT_ON_THE_WARM_STARTUP_PATH if name in added)
-    assert unwanted == [], {name: report["importers"].get(name) for name in unwanted}
+    importers = report["importers"]
+    # python-dateutil 4 imports importlib.resources itself, and pandas imports
+    # dateutil. test_vendored_schedules_do_not_use_importlib_resources covers tif1.
+    unwanted = sorted(
+        name
+        for name in _NOT_ON_THE_WARM_STARTUP_PATH
+        if name in added
+        and not (name == "importlib.resources" and _imported_by(importers.get(name), "dateutil"))
+    )
+    assert unwanted == [], {name: importers.get(name) for name in unwanted}
 
 
 # -- the block-assembly probe runs on first use ------------------------------
@@ -262,6 +275,15 @@ def test_startup_patterns_behave_like_compiled_patterns():
 def test_vendored_schedule_bytes_match_the_package_resource(relative):
     expected = files("tif1").joinpath(f"data/schedules/{relative}").read_bytes()
     assert events._vendored_schedule_bytes(relative) == expected
+
+
+def test_vendored_schedules_do_not_use_importlib_resources(monkeypatch):
+    def _unexpected(*_args: object) -> None:
+        raise AssertionError("importlib.resources was used")
+
+    monkeypatch.setattr("importlib.resources.files", _unexpected)
+    assert events._vendored_schedule_bytes("f1schedule/schedule_2025.json")
+    assert events._vendored_schedule_names("f1schedule")
 
 
 def test_vendored_schedule_names_list_the_season_files():
