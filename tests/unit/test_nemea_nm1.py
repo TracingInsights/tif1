@@ -139,6 +139,7 @@ def test_no_row_buffer_is_advised_for_huge_pages(row) -> None:
     In a process of its own and without numpy's advice for its arrays: the C
     library can give freed memory of an array, still flagged, to the buffer.
     """
+    pytest.importorskip("lz4.frame")  # the child process cannot skip
     done = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", _FLAGS, row, str(Path(__file__).parent)],
         env={**os.environ, "NUMPY_MADVISE_HUGEPAGE": "0"},
