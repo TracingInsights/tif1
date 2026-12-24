@@ -3633,7 +3633,7 @@ The narrow session interface consumed by the model family. Its public members ar
 
 ## Polars Classes
 
-On a `lib="polars"` session, tif1 returns polars versions of the models, with the same fastf1 methods. They live in `tif1.models_polars`, which never imports pandas. `tif1` exports them at the top level.
+On a `lib="polars"` session, tif1 returns polars versions of the models, with the same fastf1 methods. They live in `tif1.models_polars` and `tif1.event_polars`. They import pandas in their `to_pandas()` methods only. The session methods of `PolarsEvent`, such as `event.get_race()`, open a session with the configured library, which is pandas by default. `tif1` exports them at the top level.
 
 | pandas class | polars class | Type |
 | :--- | :--- | :--- |
@@ -3643,8 +3643,9 @@ On a `lib="polars"` session, tif1 returns polars versions of the models, with th
 | `SessionResults` | `PolarsSessionResults` | `polars.DataFrame` subclass |
 | `DriverResult` | `PolarsDriverResult` | One-row wrapper with scalar access |
 | `Driver` | `PolarsDriver` | `PolarsDriverResult` subclass |
+| `Event` | `PolarsEvent` | Read-only row of `session.event`, with [differences](/concepts/sessions#event) |
 
-`session.laps`, `driver.laps`, `get_fastest_laps()`, the telemetry of laps, the `car_data` values, `results`, and `get_driver()` return these classes. `track_status`, `session_status`, `drivers_df`, and `laps.get_weather_data()` return plain polars frames.
+`session.laps`, `driver.laps`, `get_fastest_laps()`, the telemetry of laps, the `car_data` values, `results`, `event`, and `get_driver()` return these classes. `track_status`, `session_status`, `drivers_df`, and `laps.get_weather_data()` return plain polars frames.
 
 **Data types:** The time columns are `Duration("ns")`, and `LapStartDate` and the telemetry `Date` are `Datetime("ns")`. `Brake` is `Boolean`. `PolarsSessionResults` uses the fastf1 types: `Duration` for `Q1` to `Q3`, `Time`, and `TimeGap`, `Float64` for `Position`, `GridPosition`, `Points`, and `Laps`, and `String` for the text columns.
 

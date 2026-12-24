@@ -37,7 +37,7 @@ The cache stores two primary types of data:
 - **JSON Data**: Session metadata, lap data, driver information, weather data, and race control messages in a key-value table
 - **Telemetry Data**: High-frequency sensor data (speed, throttle, brake, gear, RPM, DRS). Stored in the dedicated `telemetry_cache` table with a composite primary key on (year, gp, session, driver, lap)
 
-With `enable_cache` on (the default), `Session.load()` caches all data that it fetches. The Cache API gives manual control.
+With `enable_cache` on (the default), `Session.load()` caches all data that it fetches. The default `load()` fetches no telemetry, so the cache gets the telemetry of a driver when the code reads it. `load(telemetry="eager")` or `fetch_all_laps_telemetry()` caches the telemetry of every lap. The Cache API gives manual control.
 
 ## Getting the Cache Instance
 
@@ -116,7 +116,7 @@ cache.clear()
 
 # Load fresh data
 session = tif1.get_session(2024, "Monaco Grand Prix", "Race")
-session.load(laps=True, telemetry=True, weather=True)
+session.load(laps=True, telemetry="eager", weather=True)  # every lap's telemetry too
 print("Fresh data loaded and cached")
 ```
 
@@ -328,7 +328,7 @@ Stores JSON-serializable data in the cache with the specified key. Updates the b
 - `key` (str): Cache key in the format `"{year}/{gp}/{session}/{path}"`
 - `data` (Any): JSON-serializable data to cache (dict, list, str, int, float, bool, None)
 
-**Serialization:** Data is serialized with `orjson` for performance. Ensure that the data contains only JSON-compatible types.
+**Serialization:** Data is serialized with `meteorjson` for performance. Ensure that the data contains only JSON-compatible types.
 
 **Compression:** Serialized rows of 4096 bytes or more are compressed at the SQLite boundary with zstd level 1. Without a zstd binding, zlib level 3 is used. The in-memory LRU keeps the plain bytes.
 
@@ -507,7 +507,7 @@ Stores telemetry data for a specific driver's lap in the telemetry blob LRU and 
 - `lap` (int): Lap number
 - `data` (Any): Telemetry data structure to cache
 
-**Serialization:** Data is serialized using `orjson` before storage.
+**Serialization:** Data is serialized using `meteorjson` before storage.
 
 **Compression:** Serialized rows of 4096 bytes or more are compressed at the SQLite boundary (zstd level 1), as for `set()`.
 
@@ -1263,7 +1263,8 @@ def warm_cache(year: int, event_names: list[str]):
     for event_name in event_names:
         try:
             session = tif1.get_session(year, event_name, 'Race')
-            session.load(laps=True, telemetry=True, weather=True)
+            # "eager": the default load() leaves telemetry to the first lap access
+            session.load(laps=True, telemetry="eager", weather=True)
             print(f"✓ Cached {event_name} Race")
         except Exception as e:
             print(f"✗ Failed to cache {event_name}: {e}")

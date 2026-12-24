@@ -26,8 +26,8 @@ A load stops at the first hit:
 
 - `session.laps` checks the backend lap LRU, then the laps frame tier, then the payloads.
 - A telemetry load checks the session memo, then the telemetry frame tier, then the payloads.
-- A single lap (`lap.get_telemetry()`) reads its driver's frame-tier row and memoizes every lap of that driver. Later laps of the same driver are memo hits.
-- `session.load()` reads and decodes every driver row but builds a lap's frame only when the lap is first touched. `fetch_all_laps_telemetry()` builds all of them and returns real frames.
+- The first single lap (`lap.get_telemetry()`) of a driver usually comes from its cached payload, with or without `session.load()`. The second lap reads the frame-tier row of the driver, which holds every lap. Later laps of the same driver then come from memory. Refer to [Lazy telemetry](/concepts/sessions#lazy-telemetry).
+- On a pandas session, `session.load()` reads no driver row. A row is read and decoded when the code needs more than one lap of the driver. The frame of a lap is built at its first access. On a polars session, the default lazy `load()` also reads no row. The eager `load()` reads no row either when the frame cache holds every lap. The first two row reads each take one driver. The third takes all the other rows in one batch. An `iterlaps()` loop reads the rows of all its drivers at once. `fetch_all_laps_telemetry()` builds all of them and returns real frames.
 - The process-wide laps LRU stores a session-free copy of the laps frame. Each session gets its own bound copy, so a deleted session and its telemetry can be garbage-collected.
 - A load served from the memo and the frame tiers never starts an event loop. The async fetch pipeline runs only for laps the tiers do not hold.
 - A payload read checks the session memo, the LRU tiers, and the SQLite payload tables, in that order. On a miss, the fetch path checks the negative-verdict tier and then the CDN.
@@ -63,7 +63,7 @@ The SQLite `Cache` object fronts its database with four `LRUCache` instances. `L
 | Parsed JSON LRU | Parsed payload objects | 128 | fixed (`_PARSED_CACHE_MAX_ITEMS`) |
 | Parsed telemetry LRU | Parsed telemetry objects | 256 | fixed (`_PARSED_TELEMETRY_CACHE_MAX_ITEMS`) |
 
-Reads on the hot path do not take a lock. A hit in a parsed tier skips the orjson parse completely.
+Reads on the hot path do not take a lock. A hit in a parsed tier skips the meteorjson parse completely.
 
 ### SQLite payload tables
 
@@ -149,7 +149,11 @@ Later fetches on both paths consult `is_known_missing()` after a cache miss and 
 
 ### Live schedule row
 
-`tif1.events` stores the raw `schedule_{year}.json` of a live season in the `json` tier under `f1schedule/schedule_{year}.json`, together with its fetch time. The row is re-fetched from the `theOehrly/f1schedule` repository once it is older than `schedule_ttl_hours` (default `6.0`); a failed refresh keeps serving the stale row. Session payloads never expire; this row and the negative verdicts are the two TTL-scoped entries.
+`tif1.events` stores the raw `schedule_{year}.json` of a live season in the `json` tier under `f1schedule/schedule_{year}.json`, together with its fetch time. The row is re-fetched from the `theOehrly/f1schedule` repository once it is older than `schedule_ttl_hours` (default `6.0`); a failed refresh keeps serving the stale row. When no niquests session exists, the fetch uses the standard-library client of the first wave (`cdn_first_wave`), so a refresh does not import niquests. Session payloads never expire.
+
+### Ergast tier
+
+`tif1.ergast` and the session classification store the Stats and Jolpica answers in the `json` tier with their fetch time. Past seasons' Stats files are kept permanently. The current season's Stats files and every Jolpica answer expire after `ergast_ttl_hours` (default `6.0`). Some current-season files are kept permanently, as a past season's are. These are the Stats classifications (`results`, `quali_results`, `sprint_results`) that tif1 fetched 14 days or more after the race. 14 days is the period for a review of a result, and the repository wrote each 2026 classification file one time. The latest rounds stay on the TTL, and so do missing or empty files. A correction made after the 14 days reaches the cache only after `tif1 cache-clear --ergast` or `get_cache().invalidate("ergast")`. The full table is in the [Ergast reference](/api-reference/ergast#freshness).
 
 ### Backend lap LRU
 
@@ -166,7 +170,7 @@ clear_lap_cache()  # empties both backend lap caches
 
 ### Payload rows
 
-Payload rows hold orjson-encoded bytes. A row of 4096 bytes or more (`_SQLITE_COMPRESS_MIN_BYTES`) is compressed with zstd at level 1 (`_ZSTD_LEVEL`). Smaller rows are stored as plain `TEXT`. Legacy zlib rows stay readable because zstd frames carry a 4-byte magic prefix.
+Payload rows hold meteorjson-encoded bytes. A row of 4096 bytes or more (`_SQLITE_COMPRESS_MIN_BYTES`) is compressed with zstd at level 1 (`_ZSTD_LEVEL`). Smaller rows are stored as plain `TEXT`. Legacy zlib rows stay readable because zstd frames carry a 4-byte magic prefix.
 
 The zstd binding depends on the interpreter:
 
@@ -183,9 +187,9 @@ Pandas telemetry frames are stored per driver in `telemetry_frames_drv`. The row
 
 Rows written by earlier releases sit in `telemetry_frames` as per-lap pickles or per-lap typed-columnar blobs. The reader still serves them. When a load serves 32 or more laps of a session from these rows, a background thread rewrites them as driver rows. The per-lap rows are then deleted. The reader tells the formats apart by a magic prefix. Laps frame rows hold a pickle (protocol 5).
 
-The blob is compressed with lz4 frame at level 0. When `lz4` is not installed, the writer falls back to zstd-1. Python 3.15 has no `lz4` wheels yet, so the frame tier uses zstd there. The reader detects the codec from the magic prefix, so lz4 and zstd rows coexist in one table. The reader decompresses lz4 rows through pyarrow's codec, which releases the GIL. A batch read decompresses in a thread pool. Each chunk is decoded while the others are still in flight. Without pyarrow's lz4 support, the reader uses the serial `lz4` codec.
+The blob is compressed with lz4 frame at level 0. When `lz4` is not installed, the writer falls back to zstd-1. Python 3.15 has no `lz4` wheels yet, so the frame tier uses zstd there. The reader detects the codec from the magic prefix, so lz4 and zstd rows coexist in one table. The reader decompresses lz4 rows through pyarrow's codec, which releases the GIL. The buffers come from the system allocator, because buffers that ask for huge pages are slow on fragmented memory. A batch read decompresses in a thread pool. Each chunk is decoded while the others are still in flight. Without pyarrow's lz4 support, the reader uses the serial `lz4` codec.
 
-Polars telemetry frames are stored per driver in `telemetry_frames_pl_ipc` as one Arrow IPC file with lz4 inside the stream. String columns are written as Arrow `string_view`, which polars reads without a conversion. Rows written by earlier releases store `large_string` and read back to the same frames. A lap is a slice of the driver frame; the row's `laps` column lists the lap numbers and row counts in storage order. A partial write merges with the laps already stored for the driver. A batch read reads the IPC files in a thread pool and converts them to polars in one step. The laps are slices at a global offset.
+Polars telemetry frames are stored per driver in `telemetry_frames_pl_ipc` as one Arrow IPC file with lz4 inside the stream. String columns are written as Arrow `string_view`, which polars reads without a conversion. Rows written by earlier releases store `large_string` and read back to the same frames. A lap is a slice of the driver frame; the row's `laps` column lists the lap numbers and row counts in storage order. A partial write merges with the laps already stored for the driver. A batch read reads the IPC files in a thread pool, with polars or with pyarrow. The polars reader decodes each file on its own, and the laps are slices of the frame of their driver. The code uses pyarrow only when the process already imported it. It then converts all the files to polars in one step, and the laps are slices at a global offset.
 
 On the 1452-frame 2026 Monaco race set, a fresh process reads the pandas driver rows in 57 ms against 179 ms for per-lap rows. The polars driver rows read in 53 ms against 87 ms. The frame tier is write-once and read-many, so read speed wins over ratio.
 
@@ -342,6 +346,8 @@ Set `TIF1_ENABLE_CACHE=false` or `tif1.get_config().set("enable_cache", False)` 
 
 `offline_mode=True` keeps cache reads enabled and skips the network for payload fetches. A miss raises `NetworkError`. `ci_mode=True` skips persistent cache reads and writes for payload fetches.
 
+The default `session.load()` does not fetch telemetry, so it puts no telemetry in the cache. A lap that a cold session fetches alone goes to the payload tier, not to the frame tier. A later process builds its frame from the payload. In `offline_mode`, a driver that no earlier process read has no telemetry: its first access writes a warning and gives an empty frame. Before work without a network, run `session.load(telemetry="eager")` or `session.fetch_all_laps_telemetry()` while the network is available. Refer to [Lazy telemetry](/concepts/sessions#lazy-telemetry).
+
 <Warning>
 The first access that needs two or more of `drivers.json`, `weather.json`, and `rcm.json` prefetches them in one batch, for example `session.load()`. That batch does not check `offline_mode` or `ci_mode`, so it can still use the network and write to the cache. The laps frame tier also ignores `ci_mode`.
 </Warning>
@@ -362,7 +368,7 @@ The first access that needs two or more of `drivers.json`, `weather.json`, and `
     A row that fails to decompress, parse, or unpickle is logged and treated as a miss. The row is not deleted. The next successful write for the same key replaces it.
   </Accordion>
   <Accordion title="No TTL on positive entries">
-    Payload rows, frame rows, and memory entries never expire. Only the negative-verdict tier (`missing_payloads_ttl_days`) and the live schedule row (`schedule_ttl_hours`) are TTL-scoped. Use `invalidate()` or `clear()` to remove data.
+    Session payload rows, frame rows, and memory entries never expire. Only the negative-verdict tier (`missing_payloads_ttl_days`), the live schedule row (`schedule_ttl_hours`) and the current season's Ergast answers (`ergast_ttl_hours`) are TTL-scoped. Use `invalidate()` or `clear()` to remove data.
   </Accordion>
   <Accordion title="Directory permissions">
     The cache directory is forced to mode `0o700`. Keep the directory private: the frame tier unpickles blobs from it and trusts their origin.

@@ -21,7 +21,7 @@ This module is the primary interface for color management, style generation, and
 
 ### Key Features
 
-- **Session-Aware Lookups**: All team and driver metadata queries use session data loaded from the TracingInsights API. This ensures accuracy across seasons and race weekends. The module extracts driver lineups, team affiliations, and metadata from session results. No manual data entry or external configuration files are needed.
+- **Session-Aware Lookups**: All team and driver metadata queries use session data loaded from the TracingInsights API. This ensures accuracy across seasons and race weekends. The module extracts driver lineups, team affiliations, and metadata from session results. No manual data entry or external configuration files are needed. The lookups accept pandas and polars sessions. On a polars session they do not import pandas.
 
 - **Season-Aware Colors**: Compound color palette selection is based on the session year. The module switches between the 2018 hypersoft era and the 2019+ system. The 2018 era has 7 dry compounds with distinct colors. The 2019+ system has 3 dry compounds with red/yellow/white colors. This ensures historical accuracy in visualizations.
 
@@ -37,6 +37,8 @@ This module is the primary interface for color management, style generation, and
 - **Type Safety**: Type hints on the color, name, and style lookup functions. Invalid colormap, color scheme, and style arguments raise `ValueError`.
 
 - **Caching and Performance**: Session-specific driver/team mappings are built once per session and cached in memory. Repeated color queries do not read the session DataFrames again.
+
+- **Import cost**: `import tif1.plotting` does not import matplotlib. The color, name and style lookups do not need it. A script that only reads team colors does not load matplotlib, and `import tif1.plotting` takes about 0.02 s instead of 0.5 s. `setup_mpl`, the legend and style helpers, and the module attributes `mpl`, `plt` and `cycler` import matplotlib at their first use. rapidfuzz loads only for a fuzzy driver or team lookup.
 
 ### Error Handling Philosophy
 

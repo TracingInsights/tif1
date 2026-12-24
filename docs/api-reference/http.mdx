@@ -38,7 +38,7 @@ The networking layer is optimized for the patterns of F1 data access. These patt
 
 The networking layer is built on four core principles that guide every design decision:
 
-1. **Performance First**: Every design decision prioritizes speed and throughput. Connection pooling removes the TCP and TLS handshakes from reused connections. HTTP/2 multiplexing allows multiple requests over a single connection. JSON parsing uses `orjson`, which is faster than the standard library parser.
+1. **Performance First**: Every design decision prioritizes speed and throughput. Connection pooling removes the TCP and TLS handshakes from reused connections. HTTP/2 multiplexing allows multiple requests over a single connection. JSON parsing uses `meteorjson`, which is faster than the standard library parser.
 
 2. **Resilience by Design**: Network failures are expected, not exceptional. The circuit breaker pattern prevents cascading failures by blocking requests during sustained outages. Exponential backoff with jitter reduces load on failing services while allowing recovery. Multi-CDN fallback ensures graceful degradation when primary sources fail. The system can tolerate complete CDN failures. It recovers automatically when services come back online.
 
@@ -204,7 +204,7 @@ When loading a session for the first time, `tif1` may need to fetch 100+ telemet
 
 Lap and telemetry data can contain thousands of data points:
 
-- **Fast JSON Parsing**: Uses `orjson` on the raw response bytes
+- **Fast JSON Parsing**: Uses `meteorjson` on the raw response bytes
 - **Raw Cache Writes**: An unchanged payload is stored as the original bytes, without a new serialization
 - **Validation Pipeline**: Optional payload validation (disabled by default for performance)
 - **Cache Integration**: Parsed data automatically cached to avoid re-fetching
@@ -775,7 +775,7 @@ This is the core async fetching function behind the parallel data loading in `ti
 
 1. **Cache Lookup**: Checks the in-memory cache first, then the SQLite cache. A recent "missing on every CDN" verdict raises `DataNotFoundError` here
 2. **Network Fetch**: Tries primary CDN (jsDelivr), falls back to Hugging Face buckets, then StaticDelivr on failure
-3. **JSON Parsing**: Uses `orjson` for fast parsing, optional process pool for non-telemetry payloads
+3. **JSON Parsing**: Uses `meteorjson` for fast parsing, optional process pool for non-telemetry payloads
 4. **Validation**: Optional payload validation (non-strict mode allows partial data), off unless a `validate_*` config flag is on
 5. **Cache Write**: Persists the payload to the SQLite cache for fast subsequent access
 
@@ -1764,9 +1764,9 @@ config.set("pool_exhaustion_backoff_max", 10.0)
 
 JSON parsing is a significant bottleneck for large payloads (lap data, telemetry arrays). `tif1` uses several strategies to optimize parsing performance.
 
-**Default Strategy (orjson in thread pool):**
+**Default Strategy (meteorjson in thread pool):**
 
-By default, JSON parsing happens in the thread pool using `orjson`, which is faster than the standard library parser:
+By default, JSON parsing happens in the thread pool using `meteorjson`, which is faster than the standard library parser:
 
 ```python
 from tif1.core_utils.json_utils import parse_response_json
@@ -1776,7 +1776,7 @@ response = get_session().get(
     "https://huggingface.co/buckets/tracinginsights/2025/resolve/Bahrain%20Grand%20Prix/Race/drivers.json"
 )
 
-# orjson on the raw bytes; a lazy (multiplexed) response is resolved first
+# meteorjson on the raw bytes; a lazy (multiplexed) response is resolved first
 data = parse_response_json(response)
 print(len(data["drivers"]))
 ```

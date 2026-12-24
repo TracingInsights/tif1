@@ -39,7 +39,8 @@ The package is `src/tif1/`. Every module below exists in that directory. The for
 - `tif1.core`: owns `Session` and `get_session`, plus the lap, telemetry, weather, and race-control parsing. It re-exports the model family for backward compatibility (`tif1.core.Laps` is `tif1.models.Laps`).
 - `tif1.session`: thin re-export of `Session` and `get_session` from `tif1.core`.
 - `tif1.models`: canonical dataframe-backed domain models (`Laps`, `Lap`, `Telemetry`, `Driver`, `SessionResults`, `DriverResult`, `CircuitInfo`, `LazyTelemetryDict`) and the `TelemetryProvider` protocol that the models consume. It never imports `tif1.core` at runtime.
-- `tif1.core_utils`: shared helpers used by the loading paths: `constants` (column names, rename maps), `helpers` (payload normalization, lap-number/time coercion, DataFrame construction), `json_utils` (orjson parsing), `backend_conversion` (pandas/polars), and `resource_manager`.
+- `tif1.models_polars` and `tif1.event_polars`: the polars versions of the models and of the event row. They import pandas in their `to_pandas()` methods only. The session methods of the event, such as `event.get_race()`, open a session with the configured library, which is pandas by default.
+- `tif1.core_utils`: shared helpers used by the loading paths: `constants` (column names, rename maps), `helpers` (payload normalization, lap-number/time coercion, DataFrame construction), `json_utils` (meteorjson parsing), `backend_conversion` (pandas/polars), and `resource_manager`.
 - `tif1.types`: TypedDicts (`LapDataDict`, `TelemetryDataDict`, ...) and Literals (`SessionType`, `BackendType`, `CompoundType`).
 
 ### Loading and transport
@@ -104,7 +105,7 @@ sequenceDiagram
 ### Data transformation steps
 
 1. **CDN Fetch**: Parallel HTTP/2 requests to the CDN source chain (jsDelivr primary, Hugging Face and StaticDelivr fallbacks)
-2. **JSON Parse**: Fast parsing with orjson
+2. **JSON Parse**: Fast parsing with meteorjson
 3. **DataFrame Construction**: Column mapping and type conversion
 4. **Enrichment**: Add the `Driver` and `Team` columns from the driver list and the derived `LapTimeSeconds` column
 5. **Caching**: Store in SQLite and the in-memory LRU tiers

@@ -68,7 +68,7 @@ laps = session.laps  # Fast - only laps fetched
 
 ```python Avoid - Loading Everything
 session = tif1.get_session(2024, "Belgian Grand Prix", "Race")
-session.load()  # Fetches laps, weather, messages, and the telemetry of every lap
+session.load(telemetry="eager")  # Fetches laps, weather, messages, and the telemetry of every lap
 laps = session.laps  # Slower - unnecessary data fetched
 ```
 </CodeGroup>
@@ -129,6 +129,19 @@ session = tif1.get_session(2024, "Belgian Grand Prix", "Race", enable_cache=Fals
 # Every load hits the CDN
 ```
 </CodeGroup>
+
+### Walk a season in round order
+
+A script can ask for round r of a season right after round r-1. Then `get_session()` fetches the small files of round r+1 in the background (`session_lookahead`). A cold loop over the rounds in order takes about 40% less time. A polars script can read the round numbers from `get_event_schedule(year, lib="polars")` without importing pandas.
+
+```python
+import tif1
+
+schedule = tif1.get_event_schedule(2025, include_testing=False, lib="polars")
+for round_number in schedule["RoundNumber"]:
+    session = tif1.get_session(2025, round_number, "R", lib="polars")
+    print(round_number, session.laps.height, session.results.height)
+```
 
 ---
 

@@ -70,7 +70,7 @@ graph TB
 The backend abstraction layer in tif1 handles the complexity of supporting multiple DataFrame libraries. `get_session()` loads no data. When code reads session attributes such as `.laps` or `.weather`, tif1 runs these steps internally.
 
 1. **Fetches data** from the CDN or cache (backend-agnostic)
-2. **Parses JSON** using orjson (backend-agnostic)
+2. **Parses JSON** using meteorjson (backend-agnostic)
 3. **Constructs DataFrames** using the specified backend
 4. **Applies transformations** (column renaming, type casting) using backend-specific code
 5. **Returns typed objects** with the appropriate DataFrame type
@@ -214,14 +214,14 @@ The tables of one session are small (about 1,100 laps, or 700-800 telemetry samp
 
 ### Installation
 
-Polars (`polars>=2.0.0,<3`) is installed with `tif1`. If it is missing, for example after a manual uninstall, reinstall it alongside tif1:
+Polars (`polars>=2.2.0,<3`) is installed with `tif1`. If it is missing, for example after a manual uninstall, reinstall it alongside tif1:
 
 ```bash
 # A normal install already includes polars
 pip install tif1
 
 # Restore polars if it was removed from the environment
-pip install "polars>=2.0.0,<3"
+pip install "polars>=2.2.0,<3"
 
 # Verify installation
 python -c "import polars as pl; print(pl.__version__)"
@@ -306,6 +306,8 @@ With the polars backend, code can use these polars capabilities on the returned 
 - **Efficient string operations**: Driver name filtering and compound matching are faster
 - **Native Arrow**: Zero-copy interop with other Arrow-based tools
 - **fastf1 methods**: `session.laps` is a `PolarsLaps` and telemetry is a `PolarsTelemetry`. Both are `pl.DataFrame` subclasses with the `pick_*` and telemetry methods. A `filter`, `select`, `sort`, or `with_columns` returns a plain `pl.DataFrame`. Call the methods on it through the `df.f1` namespace, for example `laps.filter(...).f1.pick_fastest()`. Refer to the [Models API](/api-reference/models).
+- **Schedules without pandas**: `get_event_schedule(year, lib="polars")` and `get_events_remaining(lib="polars")` return a polars frame. A polars script that reads the schedule does not import pandas (about 0.3 s less per script). The default schedule stays the pandas `EventSchedule`. Refer to [Polars schedules](/api-reference/events#polars-schedules).
+- **Event and colors without pandas**: `session.event` is a `PolarsEvent`. The driver and team lookups of `tif1.plotting` read the polars frames of the session. The two do not import pandas.
 
 ---
 
@@ -1056,6 +1058,8 @@ Conversion between backends has a cost, so use it strategically. On the machine 
 | :--- | :--- |
 | Polars → Pandas (`to_pandas()`) | About 1 ms |
 | Pandas → Polars (`pl.from_pandas()`) | About 2.5 ms |
+
+The `to_pandas()` method of the tif1 laps, telemetry, and results converts a frame of up to 100,000 rows on one thread. That is as fast at these sizes, and it does not start a thread pool. `to_pandas(use_threads=True)` uses the thread pool. A plain `pl.DataFrame` from `filter` or `select` keeps the polars method, which uses threads. Give it `use_threads=False` for a small frame.
 
 <Warning>
   Frequent conversions can negate the performance benefits of using polars. Design the workflow to minimize backend switches.
@@ -2141,7 +2145,7 @@ stats2 = get_driver_statistics(2024, "Monaco", "VER")
 **Solution**:
 ```bash
 # Restore the polars version tif1 declares
-pip install "polars>=2.0.0,<3"
+pip install "polars>=2.2.0,<3"
 
 # Verify installation
 python -c "import polars as pl; print(pl.__version__)"

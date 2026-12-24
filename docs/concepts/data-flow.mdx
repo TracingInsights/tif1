@@ -1,7 +1,7 @@
 ---
 title: "Data Flow Architecture"
 icon: "diagram-project"
-description: "How data moves through tif1, from CDN requests to DataFrame delivery. Covers multi-tier caching, HTTP/2 fetching, orjson parsing, and type optimization."
+description: "How data moves through tif1, from CDN requests to DataFrame delivery. Covers multi-tier caching, HTTP/2 fetching, meteorjson parsing, and type optimization."
 keywords:
   - "data flow"
   - "architecture"
@@ -21,7 +21,7 @@ tif1 treats performance as its core principle. The multi-tier caching system, HT
 
 The tif1 architecture follows three core principles:
 
-1. **Performance First**: Every component is optimized for speed, from HTTP/2 multiplexing to orjson parsing to categorical data types.
+1. **Performance First**: Every component is optimized for speed, from HTTP/2 multiplexing to meteorjson parsing to categorical data types.
 2. **Resilience**: Multi-tier caching, circuit breakers, and retry logic ensure reliability even under adverse network conditions.
 3. **Transparency**: Logging and monitoring show what happens at each stage.
 
@@ -43,7 +43,7 @@ graph TD
     H -->|No| I{Circuit breaker open?}
     I -->|Yes| J[NetworkError]
     I -->|No| K{Try jsDelivr}
-    K -->|Success| N[orjson parse]
+    K -->|Success| N[meteorjson parse]
     K -->|Failure or 404| L{Try Hugging Face}
     L -->|Success| N
     L -->|Failure or 404| O{Try StaticDelivr}
@@ -124,7 +124,7 @@ A session with no cached data skips the cache reads (`ultra_cold_start`, on by d
 - Recovery timeout: 60 seconds
 - Automatic state transitions
 
-**JSON Parser (`orjson`)**
+**JSON Parser (`meteorjson`)**
 - High-performance JSON parsing (3x to 7x faster than stdlib `json` on tif1 payloads)
 - Direct bytes-to-Python object conversion
 
@@ -221,7 +221,7 @@ The memory cache is the fastest tier, holding raw JSON payloads and their parsed
 **Technical Specifications:**
 - Implementation: `LRUCache` built on `collections.OrderedDict` (`cache.py`)
 - Storage: In-process memory (heap)
-- Data format: orjson bytes, plus a parsed-dict front tier that skips re-parsing on repeat hits
+- Data format: meteorjson bytes, plus a parsed-dict front tier that skips re-parsing on repeat hits
 - DataFrames: held only by the per-session `SessionMemo`, the backend lap LRU, and the SQLite frame tier
 - Capacity: 1024 JSON payloads (`TIF1_MEMORY_CACHE_MAX_ITEMS`), 2048 telemetry payloads (`TIF1_MEMORY_TELEMETRY_CACHE_MAX_ITEMS`)
 - Eviction: Least Recently Used (LRU) algorithm, maintained through writes only
@@ -335,7 +335,7 @@ The primary keys are the only indexes; there are no secondary indexes. `PRAGMA u
 
 **Compression Strategy:**
 ```python
-import orjson
+import meteorjson
 
 # Python 3.14+ ships zstd in the standard library (PEP 784); older
 # interpreters use the `zstandard` package. Same libzstd, same frames.
@@ -348,7 +348,7 @@ except ImportError:
 data = {"lap": list(range(1, 58)), "time": [95.0 + i / 10 for i in range(57)]}
 
 # Serialization (write to cache)
-json_bytes = orjson.dumps(data)
+json_bytes = meteorjson.dumps(data)
 if len(json_bytes) >= 4096:
     stored = zstd.compress(json_bytes, 1)  # compressed BLOB row
 else:
@@ -359,7 +359,7 @@ else:
 
 # Deserialization (read from cache)
 json_bytes = zstd.decompress(stored) if isinstance(stored, bytes) else stored
-data = orjson.loads(json_bytes)
+data = meteorjson.loads(json_bytes)
 ```
 
 Materialized laps and telemetry DataFrames (the frame tiers) use lz4 instead. These tiers are
@@ -426,9 +426,9 @@ def get_data(key):
     if sqlite_data is not None:
         logger.debug(f"SQLite cache hit: {key}")
 
-        # Decompress (if a compressed row) and parse JSON with orjson
+        # Decompress (if a compressed row) and parse JSON with meteorjson
         json_bytes = decode_sqlite_value(sqlite_data)
-        data = orjson.loads(json_bytes)
+        data = meteorjson.loads(json_bytes)
 
         # Promote to memory cache (L1): raw bytes plus parsed object
         memory_cache[key] = json_bytes
@@ -442,7 +442,7 @@ def get_data(key):
     data = fetch_from_cdn(key)
 
     # Step 4: Save to both cache tiers (memory first, then SQLite)
-    json_bytes = orjson.dumps(data)
+    json_bytes = meteorjson.dumps(data)
     memory_cache[key] = json_bytes
     sqlite_cache.set(key, encode_sqlite_value(json_bytes))
 
@@ -887,13 +887,13 @@ The requests run under the `max_concurrent_requests` semaphore, so a large batch
 
 ### Stage 5: High-Performance JSON Parsing
 
-After the CDN fetch, tif1 parses JSON with `orjson`. On tif1 payloads, this library parses 3x to 7x faster than the standard Python `json` module.
+After the CDN fetch, tif1 parses JSON with `meteorjson`. On tif1 payloads, this library parses 3x to 7x faster than the standard Python `json` module.
 
-#### Why orjson?
+#### Why meteorjson?
 
 **Performance Comparison** (median of 7 runs, Intel Core i9-13900HX, Python 3.14):
 
-| Payload | `json` (stdlib) | `orjson` | Speedup |
+| Payload | `json` (stdlib) | `meteorjson` | Speedup |
 |---------|-----------------|----------|---------|
 | `session_laptimes.json` of a race (343 KB) | 1.9 ms | 0.6 ms | 3x |
 | One lap of telemetry (154 KB) | 1.6 ms | 0.24 ms | 7x |
@@ -908,7 +908,7 @@ After the CDN fetch, tif1 parses JSON with `orjson`. On tif1 payloads, this libr
 The block below is a simplified copy of the checks in `async_fetch.py`. A body that is not valid JSON, or not a JSON object, raises `InvalidDataError`:
 
 ```python
-import orjson
+import meteorjson
 
 import tif1
 
@@ -916,8 +916,8 @@ import tif1
 def parse_json_response(response_bytes):
     """Parse a payload the way async_fetch.py does (simplified)."""
     try:
-        data = orjson.loads(response_bytes)
-    except orjson.JSONDecodeError as e:  # a ValueError subclass
+        data = meteorjson.loads(response_bytes)
+    except meteorjson.JSONDecodeError as e:  # a ValueError subclass
         raise tif1.InvalidDataError(reason=f"JSON parsing failed: {e}")
 
     if not isinstance(data, dict):
@@ -1005,7 +1005,7 @@ The payload has 42 fields. The fields not shown are `ms1` to `ms3` (mini-sector 
 
 #### Payload Size
 
-tif1 payloads are small: one telemetry file per lap is about 150 KB. tif1 parses each payload whole with orjson; it does not stream them.
+tif1 payloads are small: one telemetry file per lap is about 150 KB. tif1 parses each payload whole with meteorjson; it does not stream them.
 
 #### Validation After Parsing
 
@@ -1625,7 +1625,7 @@ The final stage saves processed data to both cache tiers and returns the DataFra
 def save_to_cache(key, data):
     """Save a JSON payload to both cache tiers (mirrors Cache._store_json_blob)."""
 
-    blob = orjson.dumps(data)
+    blob = meteorjson.dumps(data)
 
     # Step 1: Memory tier first (fast, < 1ms); stores the raw bytes
     memory_cache.set(key, blob)
@@ -1654,13 +1654,13 @@ The payload tiers store the CDN JSON, not DataFrames. DataFrames are rebuilt fro
 payload on read, or served from the frame tier when one is materialized.
 
 ```python
-import orjson
+import meteorjson
 import zlib
 
 COMPRESS_MIN_BYTES = 4096
 
 def encode_sqlite_value(blob: bytes) -> bytes | str:
-    """Encode an orjson payload for the `cache`/`telemetry_cache` tables."""
+    """Encode an meteorjson payload for the `cache`/`telemetry_cache` tables."""
     if len(blob) >= COMPRESS_MIN_BYTES:
         if zstd_compress is not None:
             return zstd_compress(blob)          # zstd level 1 (preferred)
@@ -1680,7 +1680,7 @@ def decode_sqlite_value(stored: bytes | str) -> bytes | str:
         return zlib.decompress(stored)          # legacy zlib row
     return stored                               # plain TEXT row
 
-data = orjson.loads(decode_sqlite_value(stored))
+data = meteorjson.loads(decode_sqlite_value(stored))
 ```
 
 A corrupt compressed row raises `ValueError` inside the cache, which the read path logs
@@ -1828,7 +1828,7 @@ The examples follow `VER/laptimes.json` of the 2025 Bahrain Grand Prix race (57 
 - Naming: short upstream keys (`s1`, `sesT`, `wAT`, ...)
 - Types: Mixed (strings, numbers, booleans); missing values are the string `"None"`
 
-#### Stage 2: Python Dictionary (after orjson parsing)
+#### Stage 2: Python Dictionary (after meteorjson parsing)
 ```python
 {
     "time": [103.877, 98.403, 98.475],  # ... 57 entries
@@ -2080,8 +2080,10 @@ laps = session.laps
 # Weather loads on its first access, not before
 weather = session.weather
 
-# session.load() with its defaults (telemetry=True) also fetches the telemetry
-# of every lap: one file per lap, more than a thousand files for a race
+# session.load() with its defaults fetches no telemetry. A driver's telemetry is
+# fetched when the code reads it (on a cold session, one lap alone for a first
+# one-lap read; else all its laps in one wave). telemetry="eager" fetches every
+# lap in load(): one file per lap, more than a thousand files for a race
 ```
 
 ### 3. Categorical Data Type Optimization
@@ -2204,7 +2206,7 @@ See [Stage 4](#stage-4-async-parallel-fetching). Two settings control the parall
 
 ### 6. JSON Parsing Optimization
 
-orjson parses tif1 payloads 3x to 7x faster than stdlib `json` (see [Stage 5](#stage-5-high-performance-json-parsing)).
+meteorjson parses tif1 payloads 3x to 7x faster than stdlib `json` (see [Stage 5](#stage-5-high-performance-json-parsing)).
 
 #### Benchmark Comparison
 
@@ -2212,26 +2214,26 @@ orjson parses tif1 payloads 3x to 7x faster than stdlib `json` (see [Stage 5](#s
 import json
 import time
 
-import orjson
+import meteorjson
 
 from tif1.payload_loader import PayloadLoader
 
 # A real payload: the session_laptimes.json of a race (about 340 KB)
 loader = PayloadLoader(2025, "Bahrain%20Grand%20Prix", "Race")
-json_bytes = orjson.dumps(loader.get("session_laptimes.json"))
+json_bytes = meteorjson.dumps(loader.get("session_laptimes.json"))
 
 # stdlib json
 start = time.perf_counter()
 data_json = json.loads(json_bytes.decode("utf-8"))
 time_json = time.perf_counter() - start
 
-# orjson
+# meteorjson
 start = time.perf_counter()
-data_orjson = orjson.loads(json_bytes)
+data_orjson = meteorjson.loads(json_bytes)
 time_orjson = time.perf_counter() - start
 
 print(f"stdlib json: {time_json * 1000:.2f}ms")
-print(f"orjson: {time_orjson * 1000:.2f}ms")
+print(f"meteorjson: {time_orjson * 1000:.2f}ms")
 print(f"Speedup: {time_json / time_orjson:.1f}x")  # About 3x for this payload
 ```
 
@@ -2304,7 +2306,7 @@ telemetries = session.get_fastest_laps_tels(by_driver=True)  # One DataFrame wit
 |--------------|--------|
 | SQLite laps frame tier | Warm `session.laps` in about 1.5 ms instead of about 30 ms |
 | Memory tiers | Repeated payload reads in about 3 µs; repeated `session.laps` in about 1 µs |
-| orjson parsing | 3x to 7x faster than stdlib `json` |
+| meteorjson parsing | 3x to 7x faster than stdlib `json` |
 | Categorical types (pandas) | About 90% less memory for the `Driver`, `Team`, `Compound`, and `TrackStatus` columns |
 | Async parallel fetching | Many files in flight at once (`max_concurrent_requests`, default 22) |
 | zstd compression | About 6:1 for lap payloads, 2.5:1 for telemetry payloads on disk |
@@ -3099,7 +3101,7 @@ drivers.json: CDN fetch, one attempt per CDN
     ↓
 session_laptimes.json: async CDN fetch
     ↓
-orjson parse (validation skipped on a cold load)
+meteorjson parse (validation skipped on a cold load)
     ↓
 Payloads written to the memory and SQLite tiers
     ↓
@@ -3430,9 +3432,9 @@ tif1.get_config().set("timeout", int(adaptive_timeout.get_timeout()))
 Load only the required data.
 
 ```python
-# Bad: Load everything. telemetry=True fetches one telemetry file per lap
+# Bad: Load everything. telemetry="eager" fetches one telemetry file per lap
 # of every driver (more than a thousand files for a race):
-#   session.load()  # laps, telemetry of every lap, weather, messages
+#   session.load(telemetry="eager")  # laps, telemetry of every lap, weather, messages
 
 # Good: Load selectively
 session = tif1.get_session(2025, "Monaco", "Race")
@@ -3718,7 +3720,7 @@ The tif1 data flow architecture targets maximum performance, reliability, and de
 - Every component optimized for speed
 - Multi-tier caching: a warm `session.laps` loads in about 1.5 ms, a repeated access in about 1 µs
 - HTTP/2 multiplexing enables parallel fetching
-- orjson parses tif1 payloads 3x to 7x faster than stdlib `json`
+- meteorjson parses tif1 payloads 3x to 7x faster than stdlib `json`
 - Categorical types cut the memory of the text columns by about 90% (pandas)
 - Polars frames use 25-40% less memory than pandas frames
 

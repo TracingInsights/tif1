@@ -12,7 +12,7 @@ keywords:
   - "zero-copy conversion"
   - "performance optimization"
   - "Apache Arrow"
-  - "orjson"
+  - "meteorjson"
   - "pandas polars interop"
 ---
 
@@ -27,7 +27,7 @@ keywords:
 The core utilities package (`tif1.core_utils`) is organized into five specialized modules. Each module addresses a critical aspect of the library's performance and functionality:
 
 1. **Backend Conversion** (`backend_conversion.py`) - Zero-copy DataFrame conversion between pandas and polars using Apache Arrow
-2. **JSON Utilities** (`json_utils.py`) - High-performance JSON parsing with orjson, providing 2-3x faster deserialization
+2. **JSON Utilities** (`json_utils.py`) - High-performance JSON parsing with meteorjson, providing 2-3x faster deserialization
 3. **Helper Functions** (`helpers.py`) - DataFrame manipulation, validation, and data transformation utilities
 4. **Constants** (`constants.py`) - Column name mappings, rename dictionaries, and configuration constants
 5. **Resource Manager** (`resource_manager.py`) - Context manager for guaranteed resource cleanup with LIFO ordering
@@ -95,7 +95,7 @@ The core_utils module is designed with performance as the primary concern:
 
 - **Lazy imports**: polars loads only on first use (`_ensure_polars_available()`)
 - **Arrow interchange**: Numeric columns move between pandas and polars without a copy
-- **orjson**: JSON parsing and serialization in Rust
+- **meteorjson**: JSON parsing and serialization in Rust
 - **Memoization**: `_encode_url_component` keeps an LRU cache of encoded names
 - **Categorical dtypes**: Low-cardinality lap columns use less memory
 
@@ -216,7 +216,7 @@ def polars_to_pandas(
 ) -> pd.DataFrame
 ```
 
-Convert a polars DataFrame to pandas using zero-copy Arrow conversion. This function uses `df.to_pandas()` with PyArrow extension arrays to maintain Arrow memory layout in pandas, enabling zero-copy semantics. `pyarrow` is a runtime dependency of `tif1`, so this conversion needs no extra install.
+Convert a polars DataFrame to pandas using zero-copy Arrow conversion. This function uses `df.to_pandas()` with PyArrow extension arrays to maintain Arrow memory layout in pandas, enabling zero-copy semantics. `pyarrow` is a runtime dependency of `tif1`, so this conversion needs no extra install. Frames of up to 100,000 rows convert on one thread. Larger frames use the pyarrow thread pool.
 
 **Parameters:**
 - `df` (`pl.DataFrame`): polars DataFrame to convert. Supports all polars data types including nested types (List, Struct), categoricals, and temporal types.
@@ -391,29 +391,29 @@ except ImportError as e:
 
 ## JSON Utilities
 
-The JSON utilities module provides high-performance JSON parsing and serialization. It uses orjson, a fast, correct JSON library for Python written in Rust. This module is critical for `tif1`'s performance because it parses large JSON payloads from the CDN. These payloads contain lap data, telemetry, and race control messages.
+The JSON utilities module provides high-performance JSON parsing and serialization. It uses meteorjson, a patched fork of the orjson library, written in Rust. orjson 3.13.0 has memory faults without a fix. In the browser (Pyodide), tif1 uses the orjson build of the Pyodide distribution. This module is critical for `tif1`'s performance because it parses large JSON payloads from the CDN. These payloads contain lap data, telemetry, and race control messages.
 
-### Why orjson?
+### Why meteorjson?
 
-orjson provides significant advantages over Python's standard library `json` module:
+meteorjson provides significant advantages over Python's standard library `json` module:
 
 - **2-3x faster parsing**: Rust-based implementation with SIMD optimizations
 - **Faster serialization**: About 9x faster than stdlib `json.dumps` on an 8 MB payload of numbers (one machine)
 - **Native bytes support**: Parse directly from HTTP response bodies without decoding
-- **NumPy support**: orjson serializes NumPy arrays only with its `OPT_SERIALIZE_NUMPY` option, and `json_dumps` does not set it
+- **NumPy support**: meteorjson serializes NumPy arrays only with its `OPT_SERIALIZE_NUMPY` option, and `json_dumps` does not set it
 - **Strict correctness**: Validates JSON spec compliance
 
 **Benchmark comparison** (parsing the 11 MB payload of the performance example below, one machine):
 ```text
 stdlib json.loads():  82ms
-orjson.loads():       36ms  (2.3x faster)
+meteorjson.loads():       36ms  (2.3x faster)
 ```
 
 ### Architecture
 
 The JSON utilities module implements a fallback strategy:
-1. **Primary**: Use orjson for maximum performance
-2. **Fallback**: Use stdlib json if orjson fails (rare edge cases)
+1. **Primary**: Use meteorjson for maximum performance
+2. **Fallback**: Use stdlib json if meteorjson fails (rare edge cases)
 3. **Automatic**: No user configuration required
 
 This ensures reliability while maintaining performance for the common case.
@@ -428,7 +428,7 @@ def json_loads(
 ) -> Any
 ```
 
-Deserialize JSON payload to Python object using accelerated orjson codec with automatic fallback to stdlib json.
+Deserialize JSON payload to Python object using accelerated meteorjson codec with automatic fallback to stdlib json.
 
 **Parameters:**
 - `payload` (`str | bytes | bytearray | memoryview`): JSON data to parse. Accepts multiple input types for flexibility:
@@ -444,7 +444,7 @@ Deserialize JSON payload to Python object using accelerated orjson codec with au
   - `str`, `int`, `float`, `bool`, `None`: JSON primitives
 
 **Raises:**
-- `json.JSONDecodeError` (a `ValueError` subclass): If the payload is not valid JSON. orjson fails first, then the stdlib fallback raises this error.
+- `json.JSONDecodeError` (a `ValueError` subclass): If the payload is not valid JSON. meteorjson fails first, then the stdlib fallback raises this error.
 
 **Performance Characteristics:**
 - **Time complexity**: O(n) where n is the payload size
@@ -539,17 +539,17 @@ start = time.perf_counter()
 data1 = json.loads(large_json)
 stdlib_time = time.perf_counter() - start
 
-# Benchmark orjson via json_loads
+# Benchmark meteorjson via json_loads
 start = time.perf_counter()
 data2 = json_loads(large_json)
-orjson_time = time.perf_counter() - start
+meteorjson_time = time.perf_counter() - start
 
 print(f"stdlib json: {stdlib_time:.3f}s")
-print(f"orjson:      {orjson_time:.3f}s")
-print(f"Speedup:     {stdlib_time / orjson_time:.2f}x")
+print(f"meteorjson:      {meteorjson_time:.3f}s")
+print(f"Speedup:     {stdlib_time / meteorjson_time:.2f}x")
 # Output (timings vary by machine):
 # stdlib json: 0.082s
-# orjson:      0.036s
+# meteorjson:      0.036s
 # Speedup:     2.31x
 ```
 
@@ -565,7 +565,7 @@ print(f"Speedup:     {stdlib_time / orjson_time:.2f}x")
 def json_dumps(data: Any) -> str
 ```
 
-Serialize Python object to JSON string using accelerated orjson codec with automatic fallback to stdlib json.
+Serialize Python object to JSON string using accelerated meteorjson codec with automatic fallback to stdlib json.
 
 **Parameters:**
 - `data` (`Any`): Python object to serialize. Supported types:
@@ -573,7 +573,7 @@ Serialize Python object to JSON string using accelerated orjson codec with autom
   - `str`, `int`, `float`, `bool`, `None`: Primitives
   - `datetime`, `date`, `time`: Temporal types (ISO 8601 format)
   - `UUID`: Converted to string
-  - `numpy.float64` scalars: orjson rejects them, so the stdlib fallback serializes them. A payload that also holds a `datetime` or `date` then raises `TypeError`. Convert NumPy values with `float()`, `int()` or `.tolist()` first.
+  - `numpy.float64` scalars: meteorjson rejects them, so the stdlib fallback serializes them. A payload that also holds a `datetime` or `date` then raises `TypeError`. Convert NumPy values with `float()`, `int()` or `.tolist()` first.
   - `dataclasses`: Serialized to dict. Call `model_dump()` on pydantic models first.
 
 **Returns:**
@@ -610,7 +610,7 @@ print(json_str)
 import numpy as np
 from tif1.core_utils.json_utils import json_dumps
 
-# json_dumps does not enable orjson's NumPy option: convert NumPy values first
+# json_dumps does not enable meteorjson's NumPy option: convert NumPy values first
 speeds = np.array([250, 280, 310])
 data = {
     "speeds": speeds.tolist(),            # ndarray -> list of int
@@ -662,7 +662,7 @@ print("Round-trip successful!")
 ```
 
 <Note>
-  `json_dumps` uses orjson, which serialized about 9x faster than stdlib json in the measurement above. It handles datetime objects, UUIDs and dataclasses without custom encoders. Convert NumPy values to Python types first.
+  `json_dumps` uses meteorjson, which serialized about 9x faster than stdlib json in the measurement above. It handles datetime objects, UUIDs and dataclasses without custom encoders. Convert NumPy values to Python types first.
 </Note>
 
 ---
@@ -688,7 +688,7 @@ Decode an HTTP response body to Python object, preferring raw-byte parsing when 
 - `AttributeError`: If the response object has neither `.content` nor `.json()`
 
 **Performance Characteristics:**
-- **Optimized path**: Parse the `.content` bytes with orjson, with no decode to text
+- **Optimized path**: Parse the `.content` bytes with meteorjson, with no decode to text
 - **Fallback path**: Use the `.json()` method
 - **Speedup**: Small with niquests, about 1.05-1.1x on 18 KB and 154 KB CDN files (one machine). niquests also parses with orjson when it is installed, after it decodes the body to text
 
@@ -787,7 +787,7 @@ for entry in payload["drivers"][:3]:
 
 **Common Pitfalls:**
 - ❌ `json.loads(response.text)` - Slow (decode + stdlib parse)
-- ⚠️ `response.json()` - Decodes to text first. niquests then parses with orjson; `requests` uses stdlib json or simplejson
+- ⚠️ `response.json()` - Decodes to text first. niquests then parses with orjson if it is installed, or with stdlib json; `requests` uses stdlib json or simplejson
 - ✅ `json_loads(response.content)` - Fast (direct bytes parse)
 - ✅ `parse_response_json(response)` - Fast (direct bytes parse, `.json()` fallback)
 
@@ -2616,7 +2616,7 @@ with ResilientManager() as manager:
 
 ### JSON Parsing
 
-The library uses orjson for JSON parsing, which provides:
+The library uses meteorjson for JSON parsing, which provides:
 - 2-3x faster parsing than stdlib json
 - Native support for bytes input
 - NumPy values need conversion to Python types before `json_dumps`
@@ -2682,7 +2682,7 @@ modified_json = json_dumps(data)
 
 ## Best Practices
 
-1. **Use orjson for JSON**: Always use `json_loads`/`json_dumps` for performance
+1. **Use meteorjson for JSON**: Always use `json_loads`/`json_dumps` for performance
 2. **Prefer PyArrow conversion**: Keep `use_pyarrow=True` for lib conversion
 3. **Validate early**: Use validation helpers to catch errors early
 4. **Register resources early**: In a `ResourceManager` subclass, register each resource as soon as it exists
@@ -2693,7 +2693,7 @@ modified_json = json_dumps(data)
 ## Summary
 
 The core_utils package provides:
-- High-performance JSON parsing with orjson
+- High-performance JSON parsing with meteorjson
 - Efficient lib conversion (pandas ↔ polars)
 - Data validation utilities
 - Column name standardization
