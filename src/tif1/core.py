@@ -18,8 +18,9 @@ import re
 import sys
 import threading
 import warnings
+import weakref
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, cast
 from urllib.parse import unquote
 
 from .cache import (
@@ -27,9 +28,11 @@ from .cache import (
     LRUCache,  # noqa: F401  # re-exported for backward compatibility
     SessionMemo,
     _suspend_gc,
+    adopt_cache,
     clear_lap_cache,  # noqa: F401  # re-exported alias (canonical home: tif1.cache)
     get_backend_lap_cache,
     get_cache,
+    hand_over_cache,
     register_frame_writer,
 )
 from .config import get_config
@@ -90,6 +93,7 @@ from .core_utils.runtime import (
     IS_EMSCRIPTEN,
     THREADS_AVAILABLE,
     import_supported_polars,
+    renew_locks_after_fork,
     run_sync_in_browser,
 )
 from .exceptions import (
@@ -101,12 +105,6 @@ from .exceptions import (
     LapNotFoundError,  # noqa: F401  # re-exported for backward compatibility
     NetworkError,
     TIF1Error,
-)
-from .models_shared import (
-    CircuitInfo,
-    LazyTelemetryDict,
-    _empty_polars_driver_laps,
-    _load_driver_lap_payload,
 )
 from .payload_loader import PayloadLoader
 
@@ -132,6 +130,7 @@ if TYPE_CHECKING:
         _LapInternal,
         _timedelta_ns,
     )
+    from .models_shared import CircuitInfo, LazyTelemetryDict
     from .types import ScheduleBackend
 else:
     # numpy (~55 ms on top of polars) loads on the first array a session
@@ -157,11 +156,26 @@ _MODEL_EXPORTS = frozenset(
     }
 )
 
+#: The :mod:`tif1.models_shared` names ``tif1.core`` re-exports (same mechanism).
+_SHARED_EXPORTS = frozenset(
+    {
+        "CircuitInfo",
+        "LazyTelemetryDict",
+        "_empty_polars_driver_laps",
+        "_load_driver_lap_payload",
+    }
+)
+
 
 def __getattr__(name: str) -> Any:
-    """The pandas model family re-exported from :mod:`tif1.models` (imported on first read)."""
+    """The model names re-exported from :mod:`tif1.models` and :mod:`tif1.models_shared`.
+
+    Either module is imported on the first read of one of its names.
+    """
     if name in _MODEL_EXPORTS:
         return getattr(_models, name)
+    if name in _SHARED_EXPORTS:
+        return getattr(_shared_models(), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -191,6 +205,19 @@ def _polars_models() -> Any:
     from . import models_polars
 
     return models_polars
+
+
+def _shared_models() -> Any:
+    """:mod:`tif1.models_shared`, imported on first use (``tif1.models`` imports it anyway).
+
+    Nemea NF2: a polars laps/results read needs none of it (~1.5 ms, most of it
+    the ``CircuitInfo`` dataclass). An import statement, not a ``lazy_module``:
+    sessions are read from several threads, and only the statement waits for an
+    import that another thread is still running.
+    """
+    from . import models_shared
+
+    return models_shared
 
 
 def _load_pandas_models() -> None:
@@ -258,6 +285,20 @@ async def fetch_multiple_async(
 #: eager load, as one does, and reads two drivers in ~45 ms instead of ~130;
 #: four also wins four drivers but costs a loop over the drivers ~45 ms.
 _LAZY_CACHED_LONE_WAVES = 2
+
+#: A loop over the drivers of a cached polars session without ``load()`` (Nemea FL2,
+#: ``Session._polars_rows_to_read``): the first three rows are read alone, so a podium reads
+#: no more than it uses. The fourth request reads four rows (in four threads about as long as
+#: one and a half alone), the eighth every row left. Windows of 4, 8 and 16 rows hold less
+#: memory when a loop stops at ten drivers, but the whole loop takes ~10 ms more.
+_ROW_WALK_LONE_DRIVERS = 3
+_ROW_WALK_WINDOW = 4
+
+#: Most drivers a cold loop of lone laps fetches ahead (Nemea NM10). A lap's file
+#: takes ~45 ms and its frame ~8 ms, so eight in flight keep the loop off the
+#: network. The window starts at two and doubles per driver, so a loop that
+#: stops after two drivers leaves two small files unread, never more than eight.
+_LONE_LOOKAHEAD_DRIVERS = 8
 
 #: Largest batch of cached laps a polars session without numpy reads one by one
 #: as orjson lists (~20 laps cost less than the numpy import of the native
@@ -521,6 +562,54 @@ def _fastest_rows_pandas(
         if not by_driver:
             break
     return list(picked.values())
+
+
+def _forget_first_wave_slots(urls: list[str]) -> None:
+    """Drop unread lookahead bodies of a session that was garbage collected.
+
+    Without ``first_wave``'s lock: a collection can start inside a block that
+    holds it. ``dict.pop`` is atomic.
+    """
+    first_wave = sys.modules.get("tif1.first_wave")
+    if first_wave is not None:
+        for url in urls:
+            first_wave._slots.pop(url, None)
+
+
+def _personal_best_laps(laps: Any, lib: str) -> dict[str, int]:
+    """``{driver: lap number}`` of the lap ``pick_drivers(driver).pick_fastest()`` returns.
+
+    One pass over four columns, for the lone-lap lookahead (Nemea NM10): a
+    wrong entry costs an unused request, never a wrong answer. Empty for a
+    table without those columns or without ``timedelta`` lap times.
+    """
+    columns = (COL_DRIVER, COL_LAP_TIME, COL_LAP_NUMBER, "IsPersonalBest")
+    if not set(columns).issubset(laps.columns):
+        return {}
+    lap_time = laps[COL_LAP_TIME]
+    if lib == "polars":
+        if not isinstance(lap_time.dtype, pl.Duration):
+            return {}
+        times = lap_time.cast(pl.Int64).to_list()
+    else:
+        if not pd.api.types.is_timedelta64_dtype(lap_time):
+            return {}
+        # tolist() of a datetime64/timedelta64 view is plain ints; NaT is negative.
+        times = lap_time.to_numpy().view("i8").tolist()
+    best: dict[str, tuple[int, int]] = {}
+    for code, ns, number, flag in zip(
+        laps[COL_DRIVER].to_list(),
+        times,
+        laps[COL_LAP_NUMBER].to_list(),
+        laps["IsPersonalBest"].to_list(),
+        strict=True,
+    ):
+        if flag is not True or ns is None or ns < 0 or number is None or math.isnan(number):
+            continue
+        held = best.get(code)
+        if held is None or ns < held[0]:
+            best[code] = (ns, int(number))
+    return {str(code): number for code, (_ns, number) in best.items()}
 
 
 def _fastest_laps_polars(laps: Any, *, by_driver: bool, drivers: list[str] | None) -> Any:
@@ -1259,6 +1348,7 @@ class Session:
         # Frames the memo builds lazily from decoded driver rows (Pergamon Q1)
         # get this session attached exactly like eagerly built ones.
         self._memo.frame_adopter = self._adopt_telemetry_frame
+        self._memo.lap_clock = self._loaded_lap_clock
         self._fastest_lap_tel_ref: tuple[str, int] | None = None
         self._fastest_lap_tel_df: DataFrame | None = None
         # The last ``_assemble_telemetry_batch``: its key, the payloads the key's
@@ -1317,6 +1407,11 @@ class Session:
         self._lazy_stream_writes: list[tuple[Any, ...]] = []
         # Drivers whose first touch was a lone lap, fetched alone (Naxos N11).
         self._lazy_lone_drivers: set[str] = set()
+        # The last lone lap and what its successors are expected to be (Nemea NM10).
+        self._lazy_lone_last: tuple[str, int] | None = None
+        self._lazy_lone_run = 0
+        self._lazy_lone_fastest: dict[str, int] | None = None
+        self._lazy_lone_ahead: list[str] = []
         self._session_tables_prefetched = False
         # Session-level tables (weather.json/rcm.json) are only fetched when
         # explicitly requested (load() flags or a property access); laps-only
@@ -1342,6 +1437,84 @@ class Session:
             session,
             self.lib,
         )
+
+    # -- pickling and copying ------------------------------------------------------
+
+    #: The loaded data a pickled session carries. Everything else is rebuilt by
+    #: ``__init__``: locks, the payload loader and the telemetry memo hold live
+    #: objects, the lookup memos are keyed on ``id()``, and telemetry is read
+    #: again from the cache.
+    _PICKLED_DATA: ClassVar[tuple[str, ...]] = (
+        "_laps",
+        "_drivers",
+        "_results",
+        "_race_control_messages",
+        "_weather",
+        "_pit_stops",
+        "_driver_standings",
+        "_constructor_standings",
+        "_requested_session_tables",
+    )
+
+    def __getstate__(self) -> dict[str, Any]:
+        """The session's identity, its loaded tables and the user's own attributes.
+
+        Telemetry is not included (a race is over 100 MB): the other process
+        reads it from the cache directory named here, or fetches it.
+        """
+        data = {name: getattr(self, name) for name in self._PICKLED_DATA}
+        if self._ergast_loaded and self._ergast_error is None:
+            data["_ergast_payload"] = self._ergast_payload
+            data["_ergast_loaded"] = True
+        if _SESSION_INFO_FILE in self._session_state:
+            data["_session_state"] = {_SESSION_INFO_FILE: self._session_state[_SESSION_INFO_FILE]}
+        init = {
+            "year": self.year,
+            "gp": self.event_name,
+            "session": self.session_name,
+            "enable_cache": self.enable_cache,
+            "lib": self.lib,
+            "ergast": self._ergast_enabled,
+            "backend": self._schedule_backend,
+        }
+        return {
+            "init": init,
+            "data": data,
+            "user": {
+                name: value
+                for name, value in self.__dict__.items()
+                if not name.startswith("_") and name not in init
+            },
+            # With the laps table loaded nothing reads these again.
+            "payloads": dict(self._memo.items("json")) if self._laps is None else {},
+            "cache_dir": hand_over_cache() if self.enable_cache else None,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Rebuild the live objects, then put the loaded data back."""
+        if state["cache_dir"] is not None:
+            adopt_cache(state["cache_dir"])
+        Session.__init__(self, **state["init"], _event_resolved=True)
+        self.__dict__.update(state["user"])
+        self.__dict__.update(state["data"])
+        for path, payload in state["payloads"].items():
+            self._memo.set("json", path, payload)
+        # A deep copy's tables still name the session they were copied from and
+        # unpickled polars tables name none. A pickled ``session.laps`` reaches
+        # this point half built (the table and its session refer to each
+        # other): only its type and ``object.__setattr__`` are safe to use.
+        for table in (self._laps, self._results):
+            table_type = type(table)
+            if "session" in getattr(table_type, "_metadata", ()) or hasattr(
+                table_type, "_tif1_attrs"
+            ):
+                object.__setattr__(table, "session", self)
+
+    def __copy__(self) -> Session:
+        """A shallow copy shares every object with the original, caches included."""
+        copied = type(self).__new__(type(self))
+        copied.__dict__.update(self.__dict__)
+        return copied
 
     def _session_cache_available(self) -> bool:
         """Check once whether persistent cache already has data for this session."""
@@ -1640,8 +1813,9 @@ class Session:
         Naxos N2: a polars session whose IPC frame tier holds every pending
         lap (the rows' ``[lap, rows]`` spans say so without the blobs) leaves
         them lazy as ``load(telemetry="lazy")`` does
-        (:meth:`_ensure_lazy_telemetry`: the first driver touched reads its
-        row alone, the second reads every remaining row in one batch).
+        (:meth:`_ensure_lazy_telemetry`: the first two row reads take their
+        drivers alone, the third every remaining row in one batch; a
+        driver's first lone lap comes from its cached payload, Nemea NM5).
         """
         ultra_cold = self._resolve_telemetry_ultra_cold_mode(None)
         if not ultra_cold and self.enable_cache and self.lib == "polars":
@@ -1785,7 +1959,13 @@ class Session:
             self._lazy_telemetry_order = list(pending)
             self._lazy_lookahead_next = None
             self._lazy_telemetry_waves = 0
+            # Laps read alone before this load() are not part of a loop after it.
+            self._lazy_lone_before = len(self._memo.single_lap_drivers)
             self._lazy_lone_drivers = set()
+            self._lazy_lone_last = None
+            self._lazy_lone_run = 0
+            self._lazy_lone_fastest = None
+            self._drop_lone_lookahead()
 
     def _ensure_lazy_telemetry(self, refs: Iterable[tuple[str, int]]) -> None:
         """Fetch the lazily loaded laps of every driver in ``refs`` (one wave for all).
@@ -1799,7 +1979,8 @@ class Session:
         (``lap.telemetry``, ``pick_fastest().get_telemetry()``,
         ``get_fastest_lap_tel()``) fetches that lap alone
         (:meth:`_lazy_lone_lap`); the driver's next touch brings the rest of
-        its laps in one wave.
+        its laps in one wave. A loop over the drivers also fetches the same
+        lap of the next drivers (:meth:`_queue_lone_lookahead`, Nemea NM10).
 
         On a session the cache holds (polars: the frame tier is not read by
         ``load()``), the first :data:`_LAZY_CACHED_LONE_WAVES` waves read
@@ -1808,7 +1989,9 @@ class Session:
         IPC row read alone costs ~10-25 ms, the pooled batch of a race's 20
         rows ~115 ms, so a loop over the drivers would otherwise pay several
         times the eager load (a loop over the laps reads its drivers at once:
-        :meth:`_ensure_lazy_telemetry_walk`).
+        :meth:`_ensure_lazy_telemetry_walk`). A ``PolarsLap``'s
+        first lone read does not get here: ``models_polars._holds_lone_lap``
+        has it built from its cached payload (Nemea NM5).
         """
         lazy = getattr(self, "_lazy_telemetry_refs", None)
         if not lazy:
@@ -1817,6 +2000,10 @@ class Session:
         with self._lazy_telemetry_lock:
             lone = self._lazy_lone_lap(refs)
             if lone is not None:
+                try:
+                    self._queue_lone_lookahead(*lone)
+                except Exception as e:  # best effort: the lap itself is fetched below
+                    logger.debug("Lone-lap lookahead skipped: %s", e)
                 self._fetch_lazy_lone_lap(*lone)
                 return
             wave: list[tuple[str, int]] = []
@@ -1910,6 +2097,90 @@ class Session:
             return None
         lone_drivers.add(driver)
         return driver, lap_num
+
+    def _queue_lone_lookahead(self, driver: str, lap_num: int) -> None:
+        """Fetch the laps a loop over the drivers reads next, beside this lone lap (Nemea NM10).
+
+        ``for d in session.drivers: laps.pick_drivers(d).pick_fastest().get_car_data()``
+        reads one file per driver, a round trip each. Once a lone lap follows
+        the previous one in laps-row order (the order of ``session.drivers``)
+        and both are their driver's fastest lap, or both have the same lap
+        number, the same lap of the next two, then four, then
+        :data:`_LONE_LOOKAHEAD_DRIVERS` drivers is fetched into
+        :mod:`tif1.first_wave` slots. The transport takes a slot's body in
+        place of its request, for a lone lap and for a driver's wave; a slot
+        that failed or passed its deadline is an ordinary request.
+        Nothing is parsed, memoized or cached before the script reads the
+        lap. Any other lone lap drops the slots left over.
+        """
+        previous = getattr(self, "_lazy_lone_last", None)
+        self._lazy_lone_last = (driver, lap_num)
+        if previous is None or not THREADS_AVAILABLE:
+            return
+        if (
+            config.get("lazy_telemetry_lookahead", 1) == 0
+            or config.get("offline_mode", False)
+            or config.get("ci_mode", False)
+        ):
+            return
+        lazy = self._lazy_telemetry_refs
+        fastest = getattr(self, "_lazy_lone_fastest", None)
+        if fastest is None:
+            fastest = self._lazy_lone_fastest = _personal_best_laps(self.laps, self.lib)
+        if fastest.get(previous[0]) == previous[1] and fastest.get(driver) == lap_num:
+            expected = fastest
+        elif previous[1] == lap_num:
+            expected = {code: lap_num for code, refs in lazy.items() if (code, lap_num) in refs}
+        else:
+            expected = {}
+        order = [code for code in self._lazy_telemetry_order if code in expected]
+        at = order.index(driver) if driver in order else 0
+        if at == 0 or order[at - 1] != previous[0]:
+            self._drop_lone_lookahead()
+            self._lazy_lone_run = 0
+            return
+        self._lazy_lone_run += 1
+        window = min(_LONE_LOOKAHEAD_DRIVERS, 2**self._lazy_lone_run)
+        sources = self._payload_loader.cdn_manager.get_sources()
+        if not sources:
+            return
+        # This lap first, then the next driver's: they take the idle connections,
+        # the others open theirs (~0.1 s) while the loop is busy.
+        urls = [
+            sources[0].format_url(
+                self.year, self.gp, self.session, f"{code}/{expected[code]}_tel.json"
+            )
+            for code in order[at : at + 1 + window]
+            if code == driver
+            or (
+                code in lazy
+                and code not in self._lazy_lone_drivers
+                and not self._should_skip_telemetry_fetch(code)
+            )
+        ]
+        ahead = self._lazy_lone_ahead
+        urls = [url for url in urls if url not in ahead]
+        if not urls:
+            return
+        from . import first_wave
+
+        timeout = max(1.0, float(config.get("timeout", 30)))
+        started: list[str] = []
+        for batch in (urls[:1], urls[1:2], urls[2:]):  # threads start in this order
+            started += first_wave.prefetch(batch, timeout=timeout)
+        if started and not ahead:  # a session the script drops leaves no bodies behind
+            finalizer: Any = weakref.finalize(self, _forget_first_wave_slots, ahead)
+            finalizer.atexit = False
+        ahead.extend(started)
+
+    def _drop_lone_lookahead(self) -> None:
+        """Drop the bodies :meth:`_queue_lone_lookahead` fetched and nothing read."""
+        ahead = getattr(self, "_lazy_lone_ahead", None)
+        if ahead:
+            from . import first_wave
+
+            first_wave.discard(ahead)
+        self._lazy_lone_ahead = []
 
     def _fetch_lazy_lone_lap(self, driver: str, lap_num: int) -> None:
         """Memoize one lap's frame from a single request, as its driver's wave builds it.
@@ -2891,7 +3162,7 @@ class Session:
             >>> ver[["SessionTime", "Speed", "X", "Y"]].head()
         """
         if self._car_data is None:
-            self._car_data = LazyTelemetryDict(self)
+            self._car_data = _shared_models().LazyTelemetryDict(self)
         return self._car_data
 
     @property
@@ -3262,7 +3533,7 @@ class Session:
 
     def _scheduled_start_utc_ns_pandas(self) -> int | None:
         try:
-            scheduled = self.event.get_session_date(self.session_name, utc=True)
+            scheduled = self._pandas_event().get_session_date(self.session_name, utc=True)
         except (ValueError, KeyError, TypeError, EventNotFoundError):
             return None
         if scheduled is None or pd.isna(scheduled):
@@ -3536,7 +3807,7 @@ class Session:
         Returns:
             Session date as pandas Timestamp, or pd.NaT if not available
         """
-        return self._event_session_date(self.event)
+        return self._event_session_date(self._pandas_event())
 
     def _event_session_date(self, event: Any) -> Any:
         """:attr:`date` read from the schedule row ``event``."""
@@ -3557,14 +3828,31 @@ class Session:
         return pd.NaT
 
     @property
-    def event(self):
-        """Placeholder for Event object."""
-        # We will implement Event properly in events.py
+    def event(self) -> Any:
+        """The schedule row of this session's Grand Prix.
+
+        A pandas :class:`tif1.events.Event`; on a polars session a
+        :class:`tif1.event_polars.PolarsEvent`, which never imports pandas.
+        """
+        backend = getattr(self, "_schedule_backend", None)
+        if self.lib == "polars":
+            from .event_polars import PolarsEvent
+
+            return PolarsEvent(self.year, *self._event_row(), backend)
+
+        from .events import get_event_by_name
+
+        if backend is None:
+            return get_event_by_name(self.year, self.event_name)
+        return get_event_by_name(self.year, self.event_name, backend=backend)
+
+    def _pandas_event(self) -> Any:
+        """:attr:`event` as the pandas ``Event`` on either backend."""
+        if self.lib != "polars":
+            return self.event
         from .events import get_event_by_name
 
         backend = getattr(self, "_schedule_backend", None)
-        if backend is None:
-            return get_event_by_name(self.year, self.event_name)
         return get_event_by_name(self.year, self.event_name, backend=backend)
 
     @property
@@ -5726,7 +6014,7 @@ class Session:
     def _empty_laps_frame(self) -> DataFrame:
         """Empty laps with the laps columns: ``models._empty_driver_laps`` (polars: no pandas)."""
         if self.lib == "polars":
-            return _empty_polars_driver_laps(self)
+            return _shared_models()._empty_polars_driver_laps(self)
         return _models._empty_driver_laps(self)
 
     def _driver_laps_frame(
@@ -5751,7 +6039,7 @@ class Session:
         if self._ergast_only:
             return self._as_session_laps(self._empty_laps_frame())
         try:
-            lap_data = _load_driver_lap_payload(self, driver, prefetched_lap_data)
+            lap_data = _shared_models()._load_driver_lap_payload(self, driver, prefetched_lap_data)
             team = self._get_driver_info(driver)["team"]
             frame = _process_lap_df(_create_lap_df(lap_data, driver, team, self.lib), self.lib)
         except DataNotFoundError:
@@ -7450,6 +7738,34 @@ class Session:
             return None
         return int(starts[lap]), int(dates[lap])
 
+    def _loaded_lap_clock(self, driver: str, lap_num: int) -> tuple[int, int] | None:
+        """:meth:`_lap_clock` from the laps as they were loaded, else None.
+
+        The stored driver rows carry the clock of the loaded table, and a script may have
+        changed ``session.laps`` since. The process' lap cache holds the table as loaded
+        (copy-on-write). None without it, and the driver's row answers.
+        """
+        key = f"{self.year}_{self.gp}_{self.session}_laps"
+        laps = cast(Any, get_backend_lap_cache(self.lib).get(key))
+        columns = {"Driver", "LapNumber", "LapStartTime", "LapStartDate"}
+        if laps is None or not columns.issubset(laps.columns):
+            return None
+        starts: Any
+        dates: Any
+        if self.lib == "polars":
+            rows = (laps["Driver"].cast(pl.String) == driver) & (laps["LapNumber"] == lap_num)
+            starts = _polars_ns_list(laps["LapStartTime"].filter(rows), timedelta=True)
+            dates = _polars_ns_list(laps["LapStartDate"].filter(rows), timedelta=False)
+        else:
+            rows = _models._driver_rows_mask(laps, driver) & (
+                laps["LapNumber"].to_numpy(dtype="float64", na_value=np.nan) == lap_num
+            )
+            starts = _pandas_ns_values(laps["LapStartTime"], rows, timedelta=True)
+            dates = _pandas_ns_values(laps["LapStartDate"], rows, timedelta=False)
+        if not len(starts) or starts[0] == _ss._NS_MIN:
+            return None
+        return int(starts[0]), int(dates[0])
+
     def _attach_session_clock(self, frame: Any, driver: str | None = None) -> Any:
         """Add ``Date`` and ``SessionTime`` (lap start plus ``Time``) to a telemetry frame.
 
@@ -7896,8 +8212,11 @@ class Session:
         telemetry_map: dict[tuple[str, int], DataFrame] = {}
         pending_refs: list[tuple[str, int]] = []
         # Frames a lazy load() still holds as sources are built in one pass
-        # here (cheaper than one memo miss per ref below).
-        self._memo.materialize_telemetry()
+        # here (cheaper than one memo miss per ref below). Rows held on polars
+        # stay whole for their own drivers (Nemea FL2): the laps of this call
+        # are cut one by one below.
+        if self.lib != "polars":
+            self._memo.materialize_telemetry()
         for ref in lap_refs:
             memoized_df = self._memo.get("telemetry_df", ref)
             if memoized_df is not None:
@@ -7910,6 +8229,11 @@ class Session:
             and self.enable_cache
             and self._session_cache_available()
         ):
+            options: dict[str, Any] = {}
+            if self.lib == "polars":  # a held row lacks the laps still pending here
+                held = {d for d, _ in pending_refs if self._memo.driver_source(d) is not None}
+                if held:
+                    options["held_rows"] = frozenset(held)
             frame_hits = get_cache().get_telemetry_frames_batch(
                 self.year,
                 self.gp,
@@ -7917,6 +8241,7 @@ class Session:
                 pending_refs,
                 lib=self.lib,
                 frame_class=self._telemetry_frame_class(),
+                **options,
             )
             mixed = bool(telemetry_map) and bool(frame_hits)
             for ref, tier_frame in frame_hits.items():
@@ -8188,6 +8513,83 @@ class Session:
                 self._remember_telemetry_payload(driver, lap_num, tel_data)
                 found.append((driver, lap_num, tel_data))
         return found
+
+    def _polars_driver_row(self, driver: str, refs: list[tuple[str, int]]) -> Any | None:
+        """The stored row that holds exactly ``refs``, all the laps asked of ``driver``, or None.
+
+        Nemea FL2: ``car_data[d]`` and a driver's ``laps.telemetry`` on a
+        cached polars session need the joined laps, not the lap frames. The
+        row is held in the memo, which cuts a lap only when somebody reads it.
+        None (:meth:`_telemetry_frames_for_refs` answers) when ``load()`` left
+        laps pending, when a lap of the driver was already handed out as a
+        frame (the caller may have edited it), and when the row is missing or
+        holds other laps than ``refs``.
+        """
+        if (
+            self.lib != "polars"
+            or self._ergast_only
+            or self._lazy_telemetry_refs
+            or not self._lazy_telemetry_from_cache()
+        ):
+            return None
+        memo = self._memo
+        walk = memo.row_walk
+        if driver not in walk:
+            walk.append(driver)
+        source = memo.untouched_source(driver)
+        if source is None:
+            read_rows = getattr(get_cache(), "get_polars_rows", None)
+            if (
+                memo.driver_source(driver) is not None
+                or not callable(read_rows)
+                or any(memo.contains("telemetry_df", ref) for ref in refs)
+            ):
+                return None
+            rows = read_rows(self.year, self.gp, self.session, self._polars_rows_to_read(driver))
+            for code, row in rows.items():
+                # A frame without the session clock gets it from the laps when it is read.
+                if memo.driver_source(code) is None and "SessionTime" in row.whole.columns:
+                    memo.add_telemetry_source(code, row)
+            source = memo.untouched_source(driver)
+            if source is None:
+                return None
+        if len(refs) != len(source.laps) or refs != [(driver, lap) for lap in source.laps]:
+            return None
+        return source
+
+    def _polars_rows_to_read(self, driver: str) -> list[str]:
+        """``driver`` and the drivers a loop reads next, whose rows are read with its own.
+
+        A loop is a run of requests for a driver's joined laps that has followed
+        ``session.drivers`` or the laps table from its first driver on. Only
+        orders already in memory are compared, so nothing is fetched for this.
+        """
+        memo = self._memo
+        walk = memo.row_walk
+        asked = len(walk)
+        laps = self._laps
+        if (
+            asked <= _ROW_WALK_LONE_DRIVERS
+            or walk[-1] != driver
+            or laps is None
+            or "Driver" not in laps.columns
+            # No row of this session could be used so far: read no more than asked.
+            or all(memo.driver_source(d) is None for d in walk)
+        ):
+            return [driver]
+        in_laps = [d for d in dict.fromkeys(cast(Any, laps)["Driver"].to_list()) if d]
+        orders = [in_laps]
+        if self._driver_rows_cache is not None:
+            loaded = set(in_laps)
+            classified = [str(row.get("driver") or "") for row in self._driver_rows_cache[1]]
+            orders.insert(0, [code for code in classified if code in loaded])
+        for order in orders:
+            if order[:asked] == walk:
+                ahead = order[asked:]
+                if asked <= _ROW_WALK_LONE_DRIVERS + _ROW_WALK_WINDOW:
+                    ahead = ahead[: _ROW_WALK_WINDOW - 1]
+                return [driver, *(d for d in ahead if memo.driver_source(d) is None)]
+        return [driver]
 
     def _telemetry_frames_for_refs(
         self, refs: list[tuple[str, int]]
@@ -8524,6 +8926,9 @@ def get_session(
 
 _preconnect_started = False
 _preconnect_lock = threading.Lock()
+renew_locks_after_fork(
+    globals(), "_FRAME_MATERIALIZATION_LOCK", "_LAZY_STREAM_WRITES_LOCK", "_preconnect_lock"
+)
 #: The first wave of a cold load (TH6) requests these at once from two pool
 #: workers, and a pooled connection serves one thread at a time: the
 #: pre-connect opens one connection per path (Olympia H11).

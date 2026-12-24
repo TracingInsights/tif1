@@ -20,7 +20,9 @@ cost; the two constants are evaluated once at import.
 from __future__ import annotations
 
 import logging
+import os
 import sys
+import threading
 from collections.abc import Callable, Coroutine
 from types import ModuleType
 from typing import Any, Final, TypeVar
@@ -40,6 +42,24 @@ IS_EMSCRIPTEN: Final[bool] = sys.platform == "emscripten"
 THREADS_AVAILABLE: Final[bool] = not IS_EMSCRIPTEN or bool(
     getattr(getattr(sys, "_emscripten_info", None), "pthreads", False)
 )
+
+
+def renew_locks_after_fork(namespace: dict[str, Any], *names: str) -> None:
+    """Give a forked child new locks for the module globals ``names``.
+
+    A lock that another thread of the parent holds at the fork stays locked in
+    the child for ever: the thread that would release it is not there. Call it
+    as ``renew_locks_after_fork(globals(), "_lock")`` below the locks.
+    """
+    if not hasattr(os, "register_at_fork"):  # Windows, Pyodide
+        return
+
+    def _renew() -> None:
+        for name in names:
+            namespace[name] = threading.Lock()
+
+    os.register_at_fork(after_in_child=_renew)
+
 
 _POLARS_MIN_MAJOR = 2
 _polars_warned = False

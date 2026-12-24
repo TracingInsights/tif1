@@ -1,0 +1,52 @@
+{
+ "lib": "pandas",
+ "pairs": 12,
+ "control_src": "~/.cache/tif1-perf/nemea/control/src",
+ "candidate_src": "~/.cache/tif1-perf/nemea/NF1/src",
+ "summary": {
+  "results": {
+   "import": {
+    "control_median": 13.5,
+    "candidate_median": 13.8,
+    "control_min": 12.8,
+    "candidate_min": 12.8,
+    "candidate_faster_pairs": "5/12"
+   },
+   "get_session": {
+    "control_median": 374.1,
+    "candidate_median": 365.6,
+    "control_min": 328.1,
+    "candidate_min": 329.6,
+    "candidate_faster_pairs": "4/12"
+   },
+   "laps": {
+    "control_median": 3.5,
+    "candidate_median": 3.4,
+    "control_min": 3.3,
+    "candidate_min": 3.3,
+    "candidate_faster_pairs": "6/12"
+   },
+   "results": {
+    "control_median": 33.0,
+    "candidate_median": 7.4,
+    "control_min": 24.8,
+    "candidate_min": 7.2,
+    "candidate_faster_pairs": "12/12"
+   },
+   "in_process_total": {
+    "control_median": 437.7,
+    "candidate_median": 391.0,
+    "control_min": 385.4,
+    "candidate_min": 353.9,
+    "candidate_faster_pairs": "9/12"
+   },
+   "process_wall": {
+    "control_median": 508.8,
+    "candidate_median": 472.4,
+    "control_min": 457.7,
+    "candidate_min": 425.3,
+    "candidate_faster_pairs": "7/12"
+   }
+  }
+ }
+}

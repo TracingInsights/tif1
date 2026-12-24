@@ -1,0 +1,45 @@
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v2 = v0.laps
+v2["LapStartTime"] = v2["LapStartTime"].iloc[0]
+v4 = v0.laps.pick_drivers("NOR").pick_fastest().telemetry
+
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v1 = v0.load()
+v2 = v0.laps
+v2["LapStartTime"] = v2["LapStartTime"].iloc[0]
+v4 = v0.laps.pick_drivers("NOR").pick_fastest().get_car_data()
+
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v1 = v0.load()
+v2 = v0.laps
+v2["LapStartTime"] = v2["LapStartTime"].dt.total_seconds()
+v4 = v0.laps.pick_drivers("NOR").pick_fastest().get_car_data()
+
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v1 = v0.load()
+v2 = v0.laps
+v2.drop(columns="LapStartTime", inplace=True)
+v4 = v0.laps.pick_drivers("NOR").pick_fastest().get_car_data()
+
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v1 = v0.load()
+v2 = v0.laps
+v2.sort_values("LapTime", inplace=True, ascending=False)
+v4 = v0.laps.pick_drivers("NOR").pick_fastest().get_car_data()
+
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v1 = v0.load()
+v2 = v0.laps
+v2["LapNumber"] = v2["LapNumber"].astype(str)
+v4 = v0.laps.pick_drivers("NOR").pick_fastest().get_car_data()
+
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v1 = v0.load()
+v2 = v0.laps
+v2["LapStartDate"] = v2["LapStartDate"].iloc[-1]
+v4 = v0.laps.pick_drivers("NOR").pick_fastest().get_car_data()
+v5 = v0.laps.pick_drivers("NOR").pick_lap(20).telemetry
+
+v0 = tif1.get_session(2025, 4, "R", lib="pandas")
+v1 = v0.laps.pick_driver("VER")
+v1["Stint"].to_numpy()[:] = 0

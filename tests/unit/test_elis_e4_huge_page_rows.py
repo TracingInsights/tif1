@@ -1,33 +1,22 @@
-"""Elis E4: frame-tier rows decompressed into huge-page buffers.
+"""Elis E4: ``tif1_native.lz4_frame_decompress_into`` (tif1-native >= 0.2.1).
 
-``tif1_native.lz4_frame_decompress_into`` (tif1-native >= 0.2.1) decodes a
-python-lz4 frame into a caller-owned buffer; ``cache._huge_page_decompress``
-hands it a ``MADV_HUGEPAGE`` anonymous mapping for rows of at least one huge
-page. Every test is offline; the native ones skip without the extension.
+It decodes a python-lz4 frame into a caller-owned buffer. Which buffer the
+frame-tier rows use is covered by ``test_nemea_nm1.py``. Every test is
+offline and skips without the extension.
 """
 
 from __future__ import annotations
 
-import mmap
-import sys
-
 import numpy as np
 import pytest
 
-from tif1 import cache
-from tif1.core_utils import frame_narrow, json_utils
+from tif1.core_utils import json_utils
 
 lz4_frame = pytest.importorskip("lz4.frame")
 
 native_into = json_utils.NATIVE_LZ4_DECOMPRESS_INTO
 needs_native = pytest.mark.skipif(
     native_into is None, reason="tif1-native >= 0.2.1 (lz4_frame_decompress_into) not installed"
-)
-needs_huge_pages = pytest.mark.skipif(
-    native_into is None
-    or not sys.platform.startswith("linux")
-    or not cache._huge_page_rows_enabled(),
-    reason="huge-page rows need tif1-native >= 0.2.1 and Linux THP",
 )
 
 
@@ -135,109 +124,3 @@ def test_corrupt_frames_raise() -> None:
             native_into(bytes(damaged), bytearray(len(content)))
         except ValueError:
             pass
-
-
-@needs_huge_pages
-def test_huge_page_buffer_is_aligned_writable_and_sized() -> None:
-    size = 5 * 1024 * 1024 + 11
-    view = cache._huge_page_buffer(size)
-    assert len(view) == size
-    assert not view.readonly
-    address = np.frombuffer(view, dtype=np.uint8).__array_interface__["data"][0]
-    assert address % cache._HUGE_PAGE_BYTES == 0
-    view[-1] = 7
-    assert view[-1] == 7
-
-
-def _plain_row(size: int) -> tuple[bytes, bytes]:
-    content = _telemetry_like(size)
-    return content, _frame(content)
-
-
-def _narrowed_row(content_len: int, expanded_len: int) -> tuple[bytes, bytes]:
-    content = _telemetry_like(content_len, seed=5)
-    plan = (expanded_len, 0, 0, ())
-    return content, frame_narrow.row_prefix(plan) + _frame(content)
-
-
-@needs_huge_pages
-def test_big_plain_row_lands_in_a_huge_page_buffer() -> None:
-    content, blob = _plain_row(3 * 1024 * 1024)
-    driver, buffer = cache._decompress_row(("VER", blob), cache._pa_lz4_codec())
-    assert driver == "VER"
-    assert isinstance(buffer, memoryview)
-    assert isinstance(buffer.obj, mmap.mmap)
-    assert bytes(buffer) == content
-
-
-@needs_huge_pages
-def test_big_narrowed_row_lands_in_a_huge_page_buffer() -> None:
-    content, blob = _narrowed_row(3 * 1024 * 1024, 4 * 1024 * 1024)
-    for codec in (cache._pa_lz4_codec(), None):
-        buffer = cache._expand_narrow_row(blob, codec)
-        assert isinstance(buffer, memoryview)
-        assert isinstance(buffer.obj, mmap.mmap)
-        assert len(buffer) == 4 * 1024 * 1024
-        assert bytes(buffer[: len(content)]) == content
-
-
-@needs_huge_pages
-def test_small_rows_keep_the_pyarrow_path() -> None:
-    content, blob = _plain_row(cache._HUGE_PAGE_BYTES - 8)
-    _driver, buffer = cache._decompress_row(("VER", blob), cache._pa_lz4_codec())
-    assert not isinstance(buffer, memoryview)
-    assert bytes(memoryview(buffer)) == content
-
-
-def test_disabled_huge_pages_use_the_codec(monkeypatch) -> None:
-    monkeypatch.setattr(cache, "_HUGE_PAGE_ROWS", [False])
-    content, blob = _plain_row(3 * 1024 * 1024)
-    _driver, buffer = cache._decompress_row(("VER", blob), cache._pa_lz4_codec())
-    assert not isinstance(buffer, memoryview)
-    assert bytes(memoryview(buffer)) == content
-    content, blob = _narrowed_row(3 * 1024 * 1024, 3 * 1024 * 1024)
-    assert bytes(memoryview(cache._expand_narrow_row(blob, None))) == content
-
-
-@pytest.mark.skipif(not hasattr(mmap, "MADV_HUGEPAGE"), reason="no MADV_HUGEPAGE here")
-def test_native_rejection_falls_back_to_the_codec(monkeypatch) -> None:
-    def reject(src, dst):
-        raise ValueError("unsupported lz4 frame: checksums")
-
-    monkeypatch.setattr(cache, "_HUGE_PAGE_ROWS", [True])
-    monkeypatch.setattr(cache, "NATIVE_LZ4_DECOMPRESS_INTO", reject)
-    content, blob = _plain_row(3 * 1024 * 1024)
-    _driver, buffer = cache._decompress_row(("VER", blob), cache._pa_lz4_codec())
-    assert bytes(memoryview(buffer)) == content
-    content, blob = _narrowed_row(3 * 1024 * 1024, 3 * 1024 * 1024 + 64)
-    buffer = cache._expand_narrow_row(blob, cache._pa_lz4_codec())
-    assert bytes(memoryview(buffer)[: len(content)]) == content
-
-
-def test_huge_page_probe_without_the_extension(monkeypatch) -> None:
-    monkeypatch.setattr(cache, "_HUGE_PAGE_ROWS", [None])
-    monkeypatch.setattr(cache, "NATIVE_LZ4_DECOMPRESS_INTO", None)
-    assert cache._huge_page_rows_enabled() is False
-    assert cache._huge_page_decompress(b"", 10) is None
-
-
-@pytest.mark.skipif(not hasattr(mmap, "MADV_HUGEPAGE"), reason="no MADV_HUGEPAGE here")
-@pytest.mark.parametrize(
-    ("setting", "expected"),
-    [("always [madvise] never\n", True), ("always madvise [never]\n", False), (None, False)],
-)
-def test_huge_page_probe_reads_the_thp_setting(monkeypatch, tmp_path, setting, expected) -> None:
-    path = tmp_path / "enabled"
-    if setting is not None:
-        path.write_text(setting, encoding="utf-8")
-    monkeypatch.setattr(cache, "_HUGE_PAGE_ROWS", [None])
-    monkeypatch.setattr(cache, "NATIVE_LZ4_DECOMPRESS_INTO", lambda _src, _dst: 0)
-    monkeypatch.setattr(cache, "_THP_ENABLED_PATH", path.as_posix())
-    assert cache._huge_page_rows_enabled() is expected
-
-
-def test_huge_page_probe_off_on_emscripten(monkeypatch) -> None:
-    monkeypatch.setattr(cache, "_HUGE_PAGE_ROWS", [None])
-    monkeypatch.setattr(cache, "NATIVE_LZ4_DECOMPRESS_INTO", lambda _src, _dst: 0)
-    monkeypatch.setattr(cache, "IS_EMSCRIPTEN", True)
-    assert cache._huge_page_rows_enabled() is False

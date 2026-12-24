@@ -36,6 +36,8 @@ import threading
 from datetime import UTC, datetime
 from typing import Any
 
+from .core_utils.runtime import renew_locks_after_fork
+
 logger = logging.getLogger(__name__)
 
 
@@ -73,6 +75,7 @@ class _Record:
 
 
 _lock = threading.Lock()
+renew_locks_after_fork(globals(), "_lock")
 _current: _Record | None = None
 #: Lookahead slots fetched for the round after :data:`_current`.
 _next_slots: list[str] = []

@@ -1,0 +1,84 @@
+diff --git a/tools/perf/zz_base_src/tif1/cache.py b/src/tif1/cache.py
+index 5c0a908..19ce2a6 100644
+--- a/tools/perf/zz_base_src/tif1/cache.py
++++ b/src/tif1/cache.py
+@@ -2507,6 +2507,42 @@ class Cache:
+             return None
+         return row[0] if row is not None else None
+ 
++    def _lone_frame_blob(self, table: str, session_key: tuple[Any, ...], driver: str) -> Any:
++        """The ``frame`` of ``driver``'s row for a read of one row, or None without a row.
++
++        Nemea FL1: ``SELECT frame`` copies a row twice, into SQLite's record
++        buffer and into the ``bytes``; glibc gives both back to the kernel
++        after every row, so a loop over the drivers pays ~1700 page faults a
++        row for them. ``blobopen`` copies the row once, and one buffer is
++        small enough to be kept for the next row. The lookup and the blob
++        share a read transaction (the open one when writes are pending: they
++        are never committed here), so the rowid is the row of the key. The
++        plain query decides whenever the blob cannot be opened.
++        """
++        conn = self.conn
++        if conn is None:
++            return None
++        where = "WHERE year = ? AND gp = ? AND session = ? AND driver = ?"
++        key = (*session_key, driver)
++        with self._sqlite_lock:
++            try:
++                own = not conn.in_transaction
++                if own:
++                    conn.execute("BEGIN")
++                try:
++                    row = conn.execute(f"SELECT rowid FROM {table} {where}", key).fetchone()
++                    if row is None:
++                        return None
++                    with conn.blobopen(table, "frame", row[0], readonly=True) as handle:
++                        return handle.read()
++                finally:
++                    if own and conn.in_transaction:
++                        conn.execute("COMMIT")
++            except (AttributeError, *_FRAME_ROW_READ_ERRORS) as e:
++                logger.debug("Blob of %s in %s not opened: %s", driver, table, e)
++            row = conn.execute(f"SELECT frame FROM {table} {where}", key).fetchone()
++        return None if row is None else row[0]
++
+     def _read_polars_row_locked(self, session_key: tuple[Any, ...], driver: str) -> tuple[Any, Any]:
+         """``(laps, frame)`` of ``driver``'s IPC row read on the main connection."""
+         conn = self.conn
+@@ -3578,29 +3614,21 @@ class Cache:
+         the driver, the row cannot be read, or a lap is not stored in it
+         (the caller falls back to per-lap frames + concat).
+         """
+-        conn = self.conn
+-        if conn is None or not laps or not _FRAME_CODEC_AVAILABLE:
++        if self.conn is None or not laps or not _FRAME_CODEC_AVAILABLE:
+             return None
+         try:
+-            with self._sqlite_lock:
+-                # One row stays on the main connection (Delphi D9 measured a
+-                # worker-thread read of a single row as no faster: the pool
+-                # hand-off and the first reader connection cost what the
+-                # main-arena page faults of one ~3.5 MB row do).
+-                row = conn.execute(
+-                    f"SELECT frame FROM {_PANDAS_DRIVER_TABLE} WHERE year = ? AND gp = ? "
+-                    "AND session = ? AND driver = ?",
+-                    (year, gp, session, driver),
+-                ).fetchone()
+-        except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
++            # One row stays on the main connection and this thread (Delphi D9
++            # measured a worker-thread read of a single row as no faster).
++            blob = self._lone_frame_blob(_PANDAS_DRIVER_TABLE, (year, gp, session), driver)
++        except (AttributeError, RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
+             logger.warning("Driver frame tier read error: %s", e)
+             return None
+-        if row is None:
++        if blob is None:
+             return None
+         from .core_utils.frame_codec import decode_driver_merged
+ 
+         try:
+-            for chunk in _decompress_frame_rows([(driver, row[0])], min_parallel=2):
++            for chunk in _decompress_frame_rows([(driver, blob)], min_parallel=2):
+                 for _driver, raw in chunk:
+                     return decode_driver_merged(
+                         raw, [int(lap) for lap in laps], frame_class, drop_repeats=drop_repeats

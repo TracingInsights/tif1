@@ -28,6 +28,8 @@ The `tif1.utils` module is a set of helpers for analysis code, compatible with `
 
 Session loading does not use these helpers: `tif1` builds its time columns with vectorized pandas or Polars code. Use the helpers on custom data, such as timing strings from a CSV file.
 
+`import tif1.utils` loads neither pandas nor numpy. The first call that needs them imports them.
+
 <Note>
   `recursive_dict_get` and `delta_time` return defaults (`{}`, `None` or an empty Series) instead of raising. `to_timedelta` and `to_datetime` raise the pandas error for input that pandas cannot parse.
 </Note>
@@ -223,7 +225,7 @@ Converts various datetime representations to a standardized pandas Timestamp obj
 
 #### Behavior Details
 
-This function is a thin wrapper around pandas' `pd.to_datetime()` function, providing:
+This function gives the results of pandas' `pd.to_datetime()` function, providing:
 
 1. **Automatic format detection**: Pandas detects ISO 8601, RFC 3339, and common datetime string formats
 2. **Numeric input**: Numbers are read as nanoseconds since the epoch
@@ -233,7 +235,7 @@ This function is a thin wrapper around pandas' `pd.to_datetime()` function, prov
 #### Performance Characteristics
 
 - **O(1) complexity** for all input types
-- **Delegates to pandas**: Uses pandas' optimized C-based datetime parsing
+- **Delegates to pandas**: A full ISO string goes to `pd.Timestamp`, which is faster in a loop. All other input goes to `pd.to_datetime()`
 - **Timezone-aware**: Handles both naive and timezone-aware datetimes
 - **Error handling**: An unparseable string raises `ValueError`; `None` gives `NaT`
 
@@ -386,7 +388,7 @@ Estimates the time delta between two laps at each telemetry sample of the refere
 #### Parameters
 
 - **`reference_lap`** (`Lap` or telemetry DataFrame): The baseline lap
-  - A `Lap` from `laps.pick_fastest()` or `driver.get_lap(n)`, or a telemetry frame with `Time` and `Distance`
+  - A `Lap` from `laps.pick_fastest()` or `driver.get_lap(n)`, or a telemetry frame with `Time` and `Distance`, from a pandas or a polars session
   - Telemetry is fetched through `get_car_data()` (Polars frames are converted to pandas)
 
 - **`compare_lap`** (`Lap` or telemetry DataFrame): The lap to compare against the reference

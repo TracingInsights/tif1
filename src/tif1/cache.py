@@ -44,7 +44,6 @@ from urllib.parse import quote, unquote
 from .core_utils.constants import MAX_CACHE_SIZE
 from .core_utils.gc_control import suspend_gc as _suspend_gc
 from .core_utils.json_utils import (
-    NATIVE_LZ4_DECOMPRESS_INTO,
     NATIVE_TELEMETRY_DECODER_AVAILABLE,
     decode_one_telemetry_payload,
     decode_telemetry_payload,
@@ -203,78 +202,6 @@ def _compress_driver_row(prefix: bytes | None, content: bytes | bytearray | memo
 # ``frame_narrow.NARROW_MAGIC``, repeated so the check imports nothing).
 _NARROW_ROW_MAGIC = b"TF1\x03"
 
-# Elis E4: the 20 driver rows of a race decompress into 123 MB of fresh
-# memory that the kernel zero-fills one 4 KB page fault at a time (~31 000
-# minor faults, ~80 ms of system time across the decompression workers).
-# Transparent huge pages are ``madvise``-only on most distributions, so
-# neither pyarrow's pool nor malloc gets them. A row of at least one huge
-# page is decompressed by ``tif1-native`` straight into an anonymous private
-# ``mmap`` advised ``MADV_HUGEPAGE`` (2 MB pages: ~1 400 faults, ~30 ms of
-# system time for the race); the narrow-row widening and the frame decoder's
-# views then sit on those pages. Without the extension, ``MADV_HUGEPAGE``
-# (Windows, macOS, Pyodide) or with THP set to ``never``, rows take the
-# pyarrow codec as before.
-_HUGE_PAGE_BYTES = 2 * 1024 * 1024
-_THP_ENABLED_PATH = "/sys/kernel/mm/transparent_hugepage/enabled"
-_HUGE_PAGE_ROWS: list[bool | None] = [None]
-
-
-def _huge_page_rows_enabled() -> bool:
-    """Whether big rows decompress into huge-page buffers (probed once per process)."""
-    enabled = _HUGE_PAGE_ROWS[0]
-    if enabled is None:
-        enabled = NATIVE_LZ4_DECOMPRESS_INTO is not None and not IS_EMSCRIPTEN
-        if enabled:
-            import mmap
-
-            enabled = hasattr(mmap, "MADV_HUGEPAGE")
-        if enabled:
-            try:
-                enabled = "[never]" not in Path(_THP_ENABLED_PATH).read_text(encoding="utf-8")
-            except OSError:
-                enabled = False
-        _HUGE_PAGE_ROWS[0] = enabled
-    return enabled
-
-
-def _huge_page_buffer(size: int) -> memoryview:
-    """A writable ``size``-byte view of fresh anonymous memory advised for huge pages.
-
-    The view starts on a 2 MB boundary and the advised span is rounded up to
-    whole huge pages, so every page of the row can be a huge page whatever
-    alignment the kernel picks for the mapping (the unaligned head of the
-    over-sized mapping is never touched and costs no memory). The mapping is
-    unmapped when the last view of it is released.
-    """
-    # ctypes is already loaded by numpy in every session that reads driver rows.
-    import ctypes
-    import mmap
-
-    span = -(-size // _HUGE_PAGE_BYTES) * _HUGE_PAGE_BYTES
-    mm = mmap.mmap(-1, span + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    anchor = ctypes.c_char.from_buffer(mm)
-    offset = -ctypes.addressof(anchor) % _HUGE_PAGE_BYTES
-    del anchor
-    mm.madvise(mmap.MADV_HUGEPAGE, offset, span)
-    return memoryview(mm)[offset : offset + size]
-
-
-def _huge_page_decompress(src: Any, size: int) -> memoryview | None:
-    """``src`` (an lz4 frame) decompressed into a ``size``-byte huge-page buffer, or None.
-
-    None when the huge-page path is unavailable or the native decoder rejects
-    the frame (checksums, a corrupt frame, content longer than ``size``): the
-    caller then decodes it the usual way.
-    """
-    if not _huge_page_rows_enabled():
-        return None
-    try:
-        buffer = _huge_page_buffer(size)
-        NATIVE_LZ4_DECOMPRESS_INTO(src, buffer)
-    except (BufferError, OSError, ValueError):
-        return None
-    return buffer
-
 
 def _expand_narrow_row(blob: Any, codec: Any) -> Any:
     """Decompress a narrowed driver row and widen it into a writable driver blob.
@@ -289,9 +216,7 @@ def _expand_narrow_row(blob: Any, codec: Any) -> Any:
     plan, inner = frame_narrow.split_row(blob)
     size = plan[0]
     buffer: Any = None
-    if size >= _HUGE_PAGE_BYTES and bytes(inner[:4]) == _LZ4_MAGIC:
-        buffer = _huge_page_decompress(inner, size)
-    if buffer is None and codec is not None and bytes(inner[:4]) == _LZ4_MAGIC:
+    if codec is not None and bytes(inner[:4]) == _LZ4_MAGIC:
         try:
             buffer = codec.decompress(inner, decompressed_size=size, memory_pool=_PA_LZ4_POOL[0])
         except (OSError, RuntimeError, TypeError, ValueError, _arrow_error()):
@@ -352,6 +277,11 @@ _LEGACY_UPGRADE_DELAY_S = 0.25
 #: in a fresh process) and, on the multi-MB buffers of a frame-tier read,
 #: stalls for hundreds of ms: the 20 polars IPC rows of a race took 0.5-4.6 s
 #: serially (53 ms-1.2 s on 8 threads) against 66-142 ms (22-35 ms).
+#: Nemea NM1: it asks for huge pages (``MADV_HUGEPAGE``), as tif1's own buffers
+#: did from Elis E4 until NM1. Once memory is fragmented the kernel compacts it
+#: inside every 2 MB page fault and falls back to small pages anyway: the 20
+#: pandas rows of a race took 633 ms in tif1's huge-page buffers and 385 ms
+#: from the default pool, against 83 ms from the system pool (laptop).
 _PA_LZ4_POOL: list[Any] = [None]
 
 
@@ -424,8 +354,9 @@ def _decompress_pool() -> Any:
 
 def _reset_decompress_pool() -> None:
     """Forget the pool (a forked child must not submit to the parent's threads)."""
-    global _DECOMPRESS_POOL
+    global _DECOMPRESS_POOL, _DECOMPRESS_POOL_LOCK
     _DECOMPRESS_POOL = None
+    _DECOMPRESS_POOL_LOCK = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -451,10 +382,6 @@ def _decompress_row(row: tuple[Any, ...], codec: Any) -> tuple[Any, ...] | None:
             # once per row (numpy's casts and adds release the GIL).
             return (*row[:-1], _expand_narrow_row(blob, codec))
         size = _lz4_frame_content_size(blob) if codec is not None else -1
-        if size >= _HUGE_PAGE_BYTES:
-            buffer = _huge_page_decompress(blob, size)
-            if buffer is not None:
-                return (*row[:-1], buffer)
         if size >= 0:
             # pyarrow's decoder is ~2x python-lz4's even serially
             # (0.9 vs 1.9 ms on a 1.2 MB driver row) and copies nothing.
@@ -463,7 +390,15 @@ def _decompress_row(row: tuple[Any, ...], codec: Any) -> tuple[Any, ...] | None:
                 codec.decompress(blob, decompressed_size=size, memory_pool=_PA_LZ4_POOL[0]),
             )
         return (*row[:-1], _decompress_frame_blob(blob))
-    except (*_ZSTD_ERRORS, RuntimeError, TypeError, ValueError, _arrow_error()):
+    except (
+        *_ZSTD_ERRORS,
+        OSError,
+        OverflowError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        _arrow_error(),
+    ):
         return None
 
 
@@ -1091,6 +1026,62 @@ def _read_polars_tier_row(
         return driver, None, None, 0, e
 
 
+def _cut_polars_laps(row: tuple[Any, ...], wanted: dict[str, set[int]]) -> tuple[Any, ...]:
+    """A read tier row with its lap spans replaced by the frames of its ``wanted`` laps.
+
+    ``row`` is ``(driver, lap spans, frame, height, error)``; the laps are
+    ``{(driver, lap): zero-copy slice}``. Spans that do not cover the frame
+    turn into the row's error.
+    """
+    from polars.exceptions import PolarsError
+
+    driver, lap_spans, frame, height, error = row
+    if error is not None:
+        return row
+    laps: dict[tuple[str, int], Any] = {}
+    offset = 0
+    try:
+        for raw_lap, raw_rows in lap_spans:
+            lap, n_rows = int(raw_lap), int(raw_rows)
+            if lap in wanted[driver]:
+                laps[(driver, lap)] = frame.slice(offset, n_rows)
+            offset += n_rows
+        if offset != height:
+            raise ValueError("lap spans do not cover the driver frame")
+    except (PolarsError, TypeError, ValueError, OSError) as e:
+        return driver, None, None, 0, e
+    return driver, laps, frame, height, None
+
+
+class PolarsRowSource:
+    """A polars driver's whole tier row, held by the session memo for its laps (Nemea FL2).
+
+    ``spans`` are the stored ``(lap, rows)`` pairs in row order and ``whole``
+    the frame they cover. :meth:`frame` cuts one lap without a copy; a caller
+    that wants every lap joined reads ``whole`` and needs no lap frames.
+    """
+
+    __slots__ = ("_offsets", "driver", "laps", "spans", "whole")
+
+    def __init__(self, driver: str, spans: list[tuple[int, int]], whole: Any) -> None:
+        self.driver = driver
+        self.spans = spans
+        self.whole = whole
+        self.laps = [lap for lap, _ in spans]
+        self._offsets: dict[int, tuple[int, int]] = {}
+        offset = 0
+        for lap, rows in spans:
+            self._offsets[lap] = (offset, rows)
+            offset += rows
+        if offset != whole.height or len(self._offsets) != len(spans):
+            raise ValueError("lap spans do not cover the driver frame")
+
+    def frame(self, lap: int) -> Any:
+        """The frame of ``lap`` (``KeyError`` when the row does not hold it)."""
+        offset, rows = self._offsets[lap]
+        return self.whole.slice(offset, rows)
+
+
 _IPC_CONTINUATION = 0xFFFFFFFF
 _IPC_SCHEMA, _IPC_DICTIONARY, _IPC_RECORD_BATCH = 1, 2, 3  # flatbuffer ``MessageHeader`` tags
 # LZ4 frame headers (64 KB linked blocks, no content size): polars' encoder adds
@@ -1243,6 +1234,10 @@ def _write_polars_ipc(frame: Any) -> bytes:
     # rebuilding views from ``large_string`` offsets (~5 ms per session).
     # Rows written with ``large_string`` read back to the same frame.
     level = pl.CompatLevel.newest()
+    # Nemea CB3: polars locks the frame object for the whole write. The script
+    # may read this same frame meanwhile (``pl.concat`` of one frame returns
+    # it), and then both threads wait for ever. A clone shares only the data.
+    frame = frame.clone()
     try:
         stream = frame.write_ipc_stream(None, compression="lz4", compat_level=level)
         return _ipc_file_from_stream(stream.getvalue())
@@ -1468,9 +1463,9 @@ class LazyDriverFrameSource:
     """
 
     __slots__ = (
-        "_cache",
         "_failed",
         "_frame_class",
+        "_held_cache",
         "_key",
         "_lap_set",
         "_prefetched",
@@ -1490,7 +1485,7 @@ class LazyDriverFrameSource:
         laps: list[int],
         frame_class: Any = None,
     ) -> None:
-        self._cache = cache
+        self._held_cache = cache
         self._key = (year, gp, session)
         self._frame_class = frame_class
         self.driver = driver
@@ -1500,6 +1495,16 @@ class LazyDriverFrameSource:
         self._real: Any = None
         self._prefetched: _PrefetchedRow | None = None
         self._failed = False
+
+    @property
+    def _cache(self) -> Any:
+        """The cache to read from: in a forked child its own, not the parent's."""
+        held = self._held_cache
+        if any(held is inherited for inherited in _inherited_caches):
+            own = get_cache()
+            if own.cache_dir == held.cache_dir:
+                self._held_cache = held = own
+        return held
 
     @property
     def hydrated(self) -> bool:
@@ -1553,9 +1558,8 @@ class LazyDriverFrameSource:
             raise KeyError(self.driver)
         raw = self._raw
         if raw is None:
-            prefetched = self._prefetched
-            if prefetched is not None:
-                self._prefetched = None
+            prefetched, self._prefetched = self._prefetched, None
+            if prefetched is not None and prefetched.pid == os.getpid():
                 row = prefetched.take()
                 raw = None if row is None else row[-1]
             else:
@@ -1687,7 +1691,13 @@ class SessionMemo:
         # polars drivers whose tier row was asked once for all their loaded
         # laps; a lap that row did not hold is asked for on its own after.
         self.whole_row_drivers: set[str] = set()
+        # Nemea FL2: polars drivers whose joined laps (all or some) were asked
+        # for, in the order of the first request (``Session._polars_rows_to_read``).
+        self.row_walk: list[str] = []
         self.frame_adopter: Callable[[Any, str], Any] | None = None
+        # Nemea NM4: ``(driver, lap)`` -> the lap's ``(LapStartTime, LapStartDate)``
+        # in ns; without it the adopter inserts the clock into a built lone lap.
+        self.lap_clock: Callable[[str, int], tuple[int, int] | None] | None = None
         self.fastest_lap_ref: tuple[str, int] | None = None
         self.fastest_lap_ref_laps_source_id: int | None = None
         self.fastest_lap_ref_driver_source_id: int | None = None
@@ -1763,11 +1773,23 @@ class SessionMemo:
         """
         return self._driver_sources.get(driver)
 
+    def untouched_source(self, driver: str) -> Any | None:
+        """:meth:`driver_source` while none of its laps was handed out as a frame."""
+        source = self._driver_sources.get(driver)
+        pending = self._telemetry_sources
+        if source is None or any(pending.get((driver, lap)) is not source for lap in source.laps):
+            return None
+        return source
+
     def _materialize_telemetry(self, key: Any) -> Any | None:
         source = self._telemetry_sources.pop(key, None)
         if source is None:
             return None
         if isinstance(source, LazyDriverFrameSource) and not source.hydrated:
+            frame = self._lone_lap_frame(source, key)
+            if frame is not None:
+                self._telemetry_dfs[key] = frame
+                return frame
             self._hydrate_for(source)
         # Corinth C5: a loop over the laps builds one memoized frame per lap
         # (~50 containers each); the young collections those builds trigger
@@ -1797,6 +1819,55 @@ class SessionMemo:
         self._telemetry_dfs[key] = frame
         return frame
 
+    def _lone_lap_frame(self, source: LazyDriverFrameSource, key: tuple[str, int]) -> Any | None:
+        """The first lap a script reads of a driver, built from its cached payload, or None.
+
+        Nemea NM4: a loop over the drivers that reads one lap of each (their
+        fastest) read, decompressed and decoded all 20 rows of a race
+        (~170 ms, ~250 MB) for ~2 MB of laps; a lap's payload takes ~2 ms.
+        None (the caller reads the row) for the driver's second lap, once any
+        row of the session was read, and for the first lap the row stores:
+        both are how a loop over the laps looks, which needs the rows. Also
+        None when the payload is not cached or incomplete, or when its frame
+        lacks the clock the stored frames have.
+        """
+        driver, lap = key
+        if (
+            self._lazy_hydrated_drivers
+            or driver in self.single_lap_drivers
+            or lap == min(source.laps)
+        ):
+            return None
+        self.single_lap_drivers.add(driver)
+        payload = source._cache.get_telemetry(*source._key, driver, lap)
+        if not isinstance(payload, dict) or "time" not in payload or "speed" not in payload:
+            return None
+        sizes = {len(v) for v in payload.values() if hasattr(v, "__len__") and type(v) is not str}
+        if len(sizes) != 1:
+            return None  # a damaged payload: the row may be whole
+        import numpy as np
+
+        from .core_utils.helpers import _create_telemetry_df
+
+        # The integer channels of a native-decoded payload are wrapped, not
+        # copied: an edit of the frame must not reach the cached payload.
+        payload = {
+            name: values.copy() if isinstance(values, np.ndarray) else values
+            for name, values in payload.items()
+        }
+        clock = None if self.lap_clock is None else self.lap_clock(driver, lap)
+        if clock is None and self.lap_clock is not None:
+            return None  # not the clock the stored rows have: the adopter must not add one
+        with _suspend_gc(promote=True):
+            frame = _create_telemetry_df(payload, driver, lap, "pandas", clock=clock)
+            if frame is None:
+                return None
+            if source._frame_class is not None and not isinstance(frame, source._frame_class):
+                frame = source._frame_class(frame, copy=False)
+            adopt = self.frame_adopter
+            adopted = None if adopt is None else adopt(frame, driver)
+        return adopted if adopted is not None and "SessionTime" in adopted.columns else None
+
     def _hydrate_for(self, source: LazyDriverFrameSource) -> None:
         """Read the row of ``source``: the first two drivers alone, then the rest ahead.
 
@@ -1808,7 +1879,8 @@ class SessionMemo:
         session is read ahead in the pool, in the order the laps list the
         drivers (:meth:`Cache.prefetch_telemetry_frame_rows`), so the next
         drivers find their row read while the script works on the first
-        ones. A script touching one driver reads one row, as before; queued
+        ones. A script touching one driver reads one row at most (its first
+        lone lap can come from the payload: :meth:`_lone_lap_frame`); queued
         reads ahead are cancelled at exit. When the second driver is the one
         after the first in the laps' order (a loop over the laps or the
         drivers, see :meth:`_walks_lazy_order`), or without the parallel path
@@ -1826,7 +1898,7 @@ class SessionMemo:
                 return
         lazy = {
             id(held): held
-            for held in self._telemetry_sources.values()
+            for held in list(self._telemetry_sources.values())
             if isinstance(held, LazyDriverFrameSource) and not held.hydrated
         }
         lazy.setdefault(id(source), source)
@@ -1865,7 +1937,7 @@ class SessionMemo:
         pending = list(
             {
                 id(held): held
-                for held in self._telemetry_sources.values()
+                for held in list(self._telemetry_sources.values())
                 if isinstance(held, LazyDriverFrameSource)
                 and held is not source
                 and not held.hydrated
@@ -1890,8 +1962,8 @@ class SessionMemo:
 
     def _drop_telemetry_source(self, source: Any) -> None:
         pending = self._telemetry_sources
-        for ref in [ref for ref, held in pending.items() if held is source]:
-            del pending[ref]
+        for ref in [ref for ref, held in list(pending.items()) if held is source]:
+            pending.pop(ref, None)
 
     def materialize_telemetry(self) -> None:
         """Build every pending frame (``fetch_all_laps_telemetry`` and bulk readers)."""
@@ -1905,7 +1977,7 @@ class SessionMemo:
         # builds allocate ~100 MB of short-lived containers, Rhodes R3).
         lazy = {
             id(source): source
-            for source in pending.values()
+            for source in list(pending.values())
             if isinstance(source, LazyDriverFrameSource) and not source.hydrated
         }
         if lazy:
@@ -2035,6 +2107,7 @@ class SessionMemo:
         self._telemetry_sources.clear()
         self._driver_sources.clear()
         self._lazy_hydrated_drivers.clear()
+        self.row_walk.clear()
         self._lazy_prefetch_started = False
         self._lazy_first_driver = None
         self.fastest_lap_ref = None
@@ -3027,6 +3100,7 @@ class Cache:
         lib: Literal["pandas", "polars"] = "pandas",
         whole_driver: bool = False,
         frame_class: Any = None,
+        held_rows: frozenset[str] = frozenset(),
     ) -> dict[tuple[str, int], Any]:
         """Batch-read materialized telemetry frames.
 
@@ -3040,6 +3114,8 @@ class Cache:
                 free).
             frame_class: pandas only — DataFrame subclass to build (e.g.
                 ``Telemetry``) instead of wrapping afterwards.
+            held_rows: polars only — drivers whose row the caller holds: it
+                lacks their laps asked for here, so it is not read again.
 
         Returns:
             Mapping of ``(driver, lap)`` to the unpickled DataFrame; refs with
@@ -3051,7 +3127,9 @@ class Cache:
         table = _FRAME_TABLES.get(lib, "telemetry_frames")
         results: dict[tuple[str, int], Any] = {}
         if lib == "polars":
-            results = self._get_polars_ipc_frames(year, gp, session, driver_laps)
+            in_rows = [ref for ref in driver_laps if ref[0] not in held_rows]
+            if in_rows:
+                results = self._get_polars_ipc_frames(year, gp, session, in_rows)
             driver_laps = [ref for ref in driver_laps if ref not in results]
             if not driver_laps:
                 return results
@@ -3726,7 +3804,9 @@ class Cache:
         # release the GIL: 15.5 -> 9.6 ms for 22 driver blobs with pyarrow)
         # and converted to polars ONCE from the concatenated table (10 ms)
         # instead of once per driver (25 ms); a driver's laps are then slices
-        # at a global offset. A blob that fails to read or whose schema
+        # at a global offset. This is pyarrow's path only: polars' reader gives
+        # each driver's own frame, and its laps are cut from that (Nemea NF4,
+        # _cut_polars_laps). A blob that fails to read or whose schema
         # differs from the others is converted on its own (its laps are still
         # served).
         # Pergamon Q6: each row is handed to the pool as soon as the cursor
@@ -3788,9 +3868,10 @@ class Cache:
             if parallel:
                 from concurrent.futures import ThreadPoolExecutor
 
-                with ThreadPoolExecutor(
-                    max_workers=min(_PARALLEL_DECOMPRESS_MAX_WORKERS, len(wanted))
-                ) as pool:
+                # Nemea NF4: more stream readers than CPUs only add page faults
+                # (4 CPUs, 8 -> 4 workers: 65 -> 53 ms).
+                workers = _PARALLEL_DECOMPRESS_MAX_WORKERS if use_arrow else _decompress_workers()
+                with ThreadPoolExecutor(max_workers=min(workers, len(wanted))) as pool:
                     if use_arrow:
                         with self._sqlite_lock:
                             futures = [
@@ -3805,11 +3886,21 @@ class Cache:
                             pool.submit(_read_polars_tier_row, self, params[:3], row)
                             for row in stored
                         ]
-                    read_rows = [future.result() for future in futures]
+                    # Nemea NF4: this thread cuts a driver's laps from its own
+                    # frame while the workers decode the next rows. Slices of
+                    # the concatenated frame had to wait for the last row, and
+                    # ``pl.concat`` started polars' thread pool (one thread
+                    # per CPU). Arrow tables are converted together below (P4).
+                    resolved = (future.result() for future in futures)
+                    read_rows = [
+                        row if use_arrow else _cut_polars_laps(row, wanted) for row in resolved
+                    ]
             else:
                 with self._sqlite_lock:
                     rows = conn.execute(query, params).fetchall()
                 read_rows = [_read(row) for row in rows]
+                if not use_arrow:
+                    read_rows = [_cut_polars_laps(row, wanted) for row in read_rows]
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.warning("Polars frame tier read error: %s", e)
             return results
@@ -3831,21 +3922,18 @@ class Cache:
         if unread:
             logger.warning("Polars frame tier read error: %s: %s", ", ".join(unread), read_error)
         for schema_rows in groups.values():
+            if not use_arrow:  # cut already
+                for _driver, laps, _frame, _height in schema_rows:
+                    results.update(laps)
+                continue
             try:
                 tables = [table for _, _, table, _ in schema_rows]
                 # Q6: no rechunk. Every driver blob is one record batch, so a
                 # lap slice never crosses a chunk boundary and each lap frame
                 # is still single-chunk; rechunking only copied ~100 MB.
-                if use_arrow:
-                    combined = pl.from_arrow(
-                        pa.concat_tables(tables) if len(tables) > 1 else tables[0], rechunk=False
-                    )
-                else:
-                    combined = (
-                        pl.concat(tables, how="vertical", rechunk=False)
-                        if len(tables) > 1
-                        else tables[0]
-                    )
+                combined = pl.from_arrow(
+                    pa.concat_tables(tables) if len(tables) > 1 else tables[0], rechunk=False
+                )
                 offset = 0
                 for driver, lap_spans, _table, height in schema_rows:
                     base = offset
@@ -3862,6 +3950,54 @@ class Cache:
                     for lap in wanted[driver]:
                         results.pop((driver, lap), None)
         return results
+
+    def get_polars_rows(
+        self, year: int, gp: str, session: str, drivers: list[str]
+    ) -> dict[str, PolarsRowSource]:
+        """The whole IPC rows of ``drivers`` (Nemea FL2); two or more are read in worker threads.
+
+        A driver without a row, or with a damaged one, is absent: the caller
+        goes through :meth:`get_telemetry_frames_batch`, which decides and
+        logs. Empty as well where that method reads another way: pyarrow is
+        imported, no threads, a forked child (the reader connections are the
+        parent's).
+        """
+        conn = self.conn
+        if (
+            conn is None
+            or not _FRAME_CODEC_AVAILABLE
+            or not THREADS_AVAILABLE
+            or self._connection_pid != os.getpid()
+            or _ipc_reader_prefers_arrow()
+        ):
+            return {}
+        key = (year, gp, session)
+        try:
+            with self._sqlite_lock:
+                stored = conn.execute(
+                    f"SELECT driver, rowid, length(frame) FROM {_POLARS_IPC_TABLE} WHERE year = ? "
+                    f"AND gp = ? AND session = ? AND driver IN ({', '.join('?' for _ in drivers)})",
+                    (*key, *drivers),
+                ).fetchall()
+            workers = min(_decompress_workers(), len(stored))
+            if workers > 1:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    rows = list(pool.map(lambda row: _read_polars_tier_row(self, key, row), stored))
+            else:
+                rows = [_read_polars_tier_row(self, key, row) for row in stored]
+        except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
+            logger.debug("Polars driver rows unreadable: %s", e)
+            return {}
+        sources: dict[str, PolarsRowSource] = {}
+        for driver, spans, frame, _height, error in rows:
+            if error is None:
+                with contextlib.suppress(TypeError, ValueError):
+                    sources[driver] = PolarsRowSource(
+                        driver, [(int(lap), int(count)) for lap, count in spans], frame
+                    )
+        return sources
 
     def _set_polars_ipc_frames(
         self, year: int, gp: str, session: str, frames: list[tuple[str, int, Any]]
@@ -3983,6 +4119,9 @@ class Cache:
             EOFError,
             ImportError,
             IndexError,
+            OSError,
+            OverflowError,
+            RuntimeError,
             TypeError,
             ValueError,
             pickle.UnpicklingError,
@@ -4215,6 +4354,8 @@ class Cache:
         here (an instance still held by ``_cache`` or by a running writer is
         reachable, so it is never finalized) and would risk a GC-time deadlock.
         """
+        if os is None:  # The interpreter is ending and has cleared this module.
+            return  # ``_cleanup_cache`` has committed the process' cache before that.
         self._release_resources()
 
 
@@ -4265,8 +4406,137 @@ def get_cache() -> Cache:
 
     with _cache_lock:
         if _cache is None:
-            _cache = Cache()
+            _cache = Cache() if _forked_parent is None else _open_after_fork(_forked_parent)
         return _cache
+
+
+# The parent's caches in a forked child, which opens its own (SQLite
+# connections must not cross a fork): held so that no finalizer closes a
+# connection the parent still uses.
+_inherited_caches: list[Cache] = []
+# The process' cache at the fork this process came from: its first cache
+# access opens the same directory (``_after_fork_in_child``).
+_forked_parent: Cache | None = None
+
+
+def _open_after_fork(parent: Cache) -> Cache:
+    """A forked child's own cache on the directory of its parent's.
+
+    It commits every write: the workers of a pool share the one write lock of
+    the file, and a pool ends them without their exit hooks.
+    """
+    global _forked_parent
+    _forked_parent = None
+    own = Cache(parent.cache_dir)
+    own._commit_interval = 1
+    return own
+
+
+def hand_over_cache() -> str | None:
+    """The directory of the open cache, its pending writes committed (``Session`` pickling).
+
+    The process that unpickles the session then reads the rows this one just
+    wrote. ``None`` when no cache is open.
+    """
+    cache = _cache if _cache is not None else _forked_parent
+    if not isinstance(cache, Cache) or cache.conn is None:
+        return None
+    if cache._connection_pid == os.getpid():
+        try:
+            cache.flush()
+        except sqlite3.Error as e:
+            logger.debug("Cache flush before pickling failed: %s", e)
+    return str(cache.cache_dir)
+
+
+def adopt_cache(cache_dir: str) -> None:
+    """Prepare this process' cache for a session pickled by a process that used ``cache_dir``.
+
+    A process with an open cache keeps it, except a forked child: SQLite
+    connections must not cross a fork, so it opens its own. A new process
+    whose cache directory was not configured opens ``cache_dir`` when that
+    holds a cache: a directory set in code (``Cache.enable_cache(path)``) is
+    unknown to a spawned worker, which would fetch everything again. A cache
+    opened here commits every write: workers share the one write lock of the
+    file, and a pool ends its workers without their exit hooks.
+    """
+    global _cache
+    from .config import _default_cache_dir, get_config
+
+    with _cache_lock:
+        cache = _cache
+        if cache is not None:
+            if isinstance(cache, Cache) and cache._connection_pid not in (None, os.getpid()):
+                _inherited_caches.append(cache)
+                _cache = _open_after_fork(cache)
+            return
+        if _forked_parent is not None:
+            _cache = _open_after_fork(_forked_parent)
+            return
+        default = str(_default_cache_dir())
+        if (
+            cache_dir != default
+            and str(get_config().get("cache_dir") or default) == default
+            and (Path(cache_dir) / "cache.sqlite").is_file()
+        ):
+            _cache = Cache(Path(cache_dir))
+            _cache._commit_interval = 1
+
+
+# Longest wait of a fork for the cache: another thread may hold ``_sqlite_lock``
+# and wait for a lock that this fork holds (``concurrent.futures`` takes its own
+# before every fork), or for the write lock of another process.
+_FORK_LOCK_WAIT_S = 0.5
+# ``cache``: the one whose lock the forking thread holds. Per thread, two can fork at once.
+_fork_hold = threading.local()
+
+
+def _commit_before_fork() -> None:
+    """Commit the open cache and hold it still while the process forks.
+
+    SQLite keeps lock state per process and file. A child forked inside a
+    write transaction inherits a write lock that nobody releases, and each of
+    its own writes waits for the whole ``sqlite_timeout``. When the lock is not
+    free in time the fork goes on without it.
+    """
+    _fork_hold.cache = None
+    cache = _cache
+    if not isinstance(cache, Cache) or cache._connection_pid != os.getpid():
+        return
+    if not cache._sqlite_lock.acquire(timeout=_FORK_LOCK_WAIT_S):
+        return
+    _fork_hold.cache = cache
+    try:
+        cache._commit_if_needed(force=True)
+    except sqlite3.Error as e:
+        logger.debug("Cache commit before a fork failed: %s", e)
+
+
+def _release_after_fork() -> None:
+    held, _fork_hold.cache = getattr(_fork_hold, "cache", None), None
+    if held is not None:
+        held._sqlite_lock.release()
+
+
+def _after_fork_in_child() -> None:
+    """Leave the parent its cache; forget its writers and the locks its threads hold."""
+    global _cache, _cache_lock, _forked_parent, _frame_writers_lock
+    _release_after_fork()
+    _cache_lock = threading.Lock()
+    _frame_writers_lock = threading.Lock()
+    _frame_writers.clear()
+    cache = _cache
+    if isinstance(cache, Cache) and cache._connection_pid not in (None, os.getpid()):
+        _inherited_caches.append(cache)
+        _forked_parent, _cache = cache, None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_commit_before_fork,
+        after_in_parent=_release_after_fork,
+        after_in_child=_after_fork_in_child,
+    )
 
 
 def _cleanup_cache() -> None:

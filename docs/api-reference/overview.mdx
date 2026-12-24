@@ -522,7 +522,7 @@ session.results                 # SessionResults: Classification, one row per dr
 session.drivers                 # list[str]: Driver numbers in finishing order ['33', '63', '44', ...]
 session.drivers_df              # DataFrame: Driver codes, teams, numbers
 session.session_info            # dict: fastf1's layout ('Meeting', 'Type', 'Name', 'StartDate', ...)
-session.event                   # Event: Schedule row (name, location, country, dates)
+session.event                   # Event (PolarsEvent with lib="polars"): Schedule row (name, location, country, dates)
 session.date                    # pd.Timestamp: Session start date and time
 session.name                    # str: Session name ("Race")
 session.event_name              # str: "Belgian Grand Prix" (session.gp is URL-encoded)
@@ -953,7 +953,7 @@ The `Session` object represents an entire Formula 1 session (Practice, Qualifyin
 - `session.track_status`, `session.session_status` - Track and session status changes, derived from the race control messages
 - `session.car_data`, `session.pos_data` - Lazy dict of each driver's telemetry for the whole session, keyed by driver number
 - `session.event_name`, `session.session_name` - Plain event and session names (`session.gp` and `session.session` are URL-encoded)
-- `session.event` - Schedule row for the event (location, country, dates)
+- `session.event` - Schedule row for the event (location, country, dates). With `lib="polars"` it is a `PolarsEvent`; `event.to_pandas()` returns the pandas `Event`
 - `session.date` - Session start as a `pd.Timestamp`
 
 **Key Methods:**

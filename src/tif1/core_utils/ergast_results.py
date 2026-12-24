@@ -682,25 +682,35 @@ def _native_result_columns(
 
 
 def _results_frame_from_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
-    """:func:`finalize_results_frame` for a non-empty ``rows``: one frame of typed columns."""
+    """:func:`finalize_results_frame` for a non-empty ``rows``: one frame of typed columns.
+
+    The two ``str`` indexes come from ``_str_index``: pandas converts such labels with
+    ``pyarrow.array``, whose first call in a process imports pyarrow's pandas shim and
+    sets up its default memory pool (5-33 ms with fragmented memory, Nemea NF1).
+    """
+    from .pandas_blocks import _str_index
+
     columns, order = _result_columns(rows)
     labels = unique_driver_labels(
         [(str(columns["DriverNumber"][i]), str(columns["Abbreviation"][i])) for i in order.tolist()]
     )
-    index = pd.Index(labels, name=None)
+    index = _str_index(labels)
     # Object arrays go in as object Series: pandas 3 would infer ``str`` from them.
-    return pd.DataFrame(
+    # The columns are numbered first: a dict of names would convert them with pyarrow.
+    frame = pd.DataFrame(
         {
-            column: (
+            position: (
                 pd.Series(array[order], index=index, dtype=object, copy=False)
                 if column in _STR_SET
                 else pd.Series(array[order], index=index, copy=False)
             )
-            for column, array in columns.items()
+            for position, (column, array) in enumerate(columns.items())
         },
         index=index,
         copy=False,
     )
+    frame.columns = _str_index(list(columns))
+    return frame
 
 
 def finalize_results_frame_polars(rows: list[dict[str, Any]]) -> Any:

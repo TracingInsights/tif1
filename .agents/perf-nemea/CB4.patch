@@ -1,0 +1,749 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 25a964c..2e9de32 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -16,9 +16,9 @@ Build/lint/test:
+ 
+ Architecture:
+ - Library source in `src/tif1/`; public API via lazy `__getattr__` exports in `__init__.py`.
+-- `core.py` is the monolith (~4200 lines): Session class, data loading, lap/telemetry/weather/race-control parsing; re-exports the model family for backward compatibility (`tif1.core.Laps` etc. are aliases of the `tif1.models` classes, resolved by a module `__getattr__`). A polars session never imports pandas: `core.py`, `core_utils/helpers.py` and `core_utils/ergast_results.py` bind `pd` (and core binds `tif1.models`) through `core_utils/lazy_import.lazy_module`, which rebinds the global to the real module on first use; pandas sessions import pandas, `tif1.models` and `core_utils/pandas_blocks.py` up front (`_load_pandas_models`). On the polars path use `is_pandas_frame`/`is_pandas_series` instead of `isinstance(x, pd.DataFrame)`, quote `cast("pd.DataFrame", ...)`, read the schedule row with `Session._event_row()` instead of the pandas `Session.event`, and build results rows with `native=True` scalars; `tests/unit/test_polars_without_pandas.py` guards it in a fresh interpreter. `session.drivers`/`drivers_df`/`results` are in classification order: `Session._driver_rows_info` keeps the upstream `drivers.json` order when it already is a classification and otherwise rebuilds it from the laps table (`_summarize_laps_for_classification`, one pass over the few needed columns, either backend); missing car numbers are backfilled from the same summary. `gp`/`session` attributes stay URL-encoded (CDN paths); `event_name`/`session_name` are the decoded forms for messages and error context. Its fetch seams `Session._fetch_from_cdn(_fast)`/`_fetch_json(_unvalidated)` are thin delegates into `payload_loader.py`, kept as one override seam for older tests. `t0_date`, `session_start_time`, `track_status`, `session_status`, `session_info` and `total_laps` read the session's `session_info.json` (fastf1's live-timing TrackStatus/SessionStatus/SessionInfo/LapCount values, published per session from 2018; `Session._session_info_file`, fetched once on first use and memoised in `_session_state`, parsed pandas-free by the `file_*` helpers of `core_utils/session_state.py`); without the file they fall back to the derivations from the race-control messages, the laps and the schedule (and a null `t0_date` in the file to the laps). On a polars session `t0_date`/`session_start_time` are stdlib `datetime`/`timedelta` (`None` when unknown) and the derived `session_info` is built from `_event_row()` (`_derived_session_info_native`), so none of them imports pandas; pandas sessions keep `pd.Timestamp`/`pd.Timedelta`/`NaT`. Tests that build an in-memory `Session` and read these properties stub `_fetch_json` (missing file -> `DataNotFoundError`) so nothing reaches the network.
+-- `models.py` is the canonical model module: `Laps`, `Lap`, `Telemetry`, `Driver`, `SessionResults`, `DriverResult`, plus the `TelemetryProvider` protocol (the backend-neutral `CircuitInfo` and `LazyTelemetryDict` live in the pandas-free `models_shared.py` and are re-exported) — the narrow (mostly private) session seam the models consume. `Session` satisfies it structurally; tests can use in-memory fakes. `models.py` must never import `core.py` at runtime (import cycle).
+-- `models_polars.py` holds the polars-native classes (`PolarsLaps`, `PolarsLap`, `PolarsTelemetry`, `PolarsSessionResults`, `PolarsDriverResult`, `PolarsDriver`, the `.f1` namespace). Its hot paths (every `pick_*`, the slices, `Laps.telemetry`, `merge_channels`, `add_distance`, `fill_missing`, `get_weather_data`, `split_qualifying_sessions`, the results frame) run on numpy masks and column gathers on a cloned `_df` instead of query plans (a plan costs ~0.5 ms, the first of a process ~7 ms); only rare inputs (non-ASCII qualifying labels, fractional lap numbers, tied status times) take the expression path. Keep new methods off the query engine. The selections never import numpy (Gortyn G4): every `PolarsLaps.pick_*`, `iterlaps(require=...)`, the results lookup behind `get_driver` and `PolarsDriver.get_lap` filter with Boolean Series masks (`_filled` is `fill_null` through `zip_with`, `_present_series`/`_valid_series`/`_isin_series`/`_text_test_series`/`_first_true`, ~20-row results on Python lists), each as fast as the numpy mask with numpy loaded. The common `PolarsTelemetry` arithmetic does not import numpy either (unsorted or null clocks in `merge_channels`/`slice_by_time(interpolate_edges=True)` still do; `add_track_status` and `get_weather_data` do not, Mycenae M8; Naxos N3: numpy plus the `numpy.ma` that polars' ndarray conversion imports were ~120 ms of the polars notebook's analysis): `add_distance`/`add_differential_distance`/`add_relative_distance` divide by full-length Series (a division by a scalar is a multiplication by its reciprocal in polars, 1 ulp off numpy) and sum with `itertools.accumulate` (numpy's `cumsum` is sequential); `slice_by_*`, `merge_channels` (`_nearest_rows`) and `fill_missing` use Boolean Series masks, `bisect` and list kernels, numpy only above `_LIST_KERNEL_MAX_ROWS` rows or above 4096 once `numpy.ma` is loaded (`_numpy_kernels`; both give the same values); `fill_missing`'s interpolation and `resample_channels(rule=)` run without query plans on frames up to `_EAGER_RESAMPLE_MAX_ROWS` (`_resample_eager`, `_linear_fill`: polars' `interpolate` is `low + step * ((high - low) / steps)`, a bin's mean a Kahan sum in row order, the plan's `join_asof` takes the last of equal timestamps). The resampler's query plan is not deterministic at the ulp level (on some frame sizes its grouped mean adds a bin's rows plainly in a thread-dependent order), so the eager resampler matches it on every bin of at most two rows and is within an ulp or so of it elsewhere, as the plan is of itself. The common telemetry reads of a polars process never import numpy either (Elis E6: ~55 ms): `pick_driver`, the one-driver lap join (`_join_one_driver_laps`), `split_qualifying_sessions`, `core._fastest_laps_polars` and the lap clock (`Session._lap_start_lookup`, lists) run on eager Series kernels (comparisons, `&`/`|`, `not_`, `filter`, slices, `Series[Series]`, never `fill_null`/`is_null`/`arg_true`/`cum_*`/`search_sorted`, which are query plans) or Python lists; `_filter_rows` takes a numpy or a Boolean Series mask (nulls drop, used as one chunk); a lone lap's payload is decoded with orjson while numpy is not imported (`json_utils.decode_one_telemetry_payload`) and built by `helpers._polars_list_telemetry_frame`, which returns `_UNHANDLED` for anything outside its clean cases so the numpy builder answers exactly as before. A pandas session never imports this module.
++- `core.py` is the monolith (~4200 lines): Session class, data loading, lap/telemetry/weather/race-control parsing; re-exports the model family for backward compatibility (`tif1.core.Laps` etc. are aliases of the `tif1.models` classes, resolved by a module `__getattr__`). A polars session never imports pandas: `core.py`, `core_utils/helpers.py` and `core_utils/ergast_results.py` bind `pd` (and core binds `tif1.models`) through `core_utils/lazy_import.lazy_module`, which rebinds the global to the real module on first use; core reaches `tif1.models_shared` through `_shared_models()`, an import statement on first use (a polars laps and results read never loads it, Nemea NF2; `tif1.core.CircuitInfo` and the other re-exports go through `__getattr__`); pandas sessions import pandas, `tif1.models` and `core_utils/pandas_blocks.py` up front (`_load_pandas_models`). On the polars path use `is_pandas_frame`/`is_pandas_series` instead of `isinstance(x, pd.DataFrame)`, quote `cast("pd.DataFrame", ...)`, read the schedule row with `Session._event_row()` (`Session.event` is a `PolarsEvent` there, `event_polars.py`: stdlib values in a dict, `datetime` dates, `None` for a missing date, `to_pandas()`; Nemea NM7; `Session._pandas_event()` is the pandas `Event` on either backend and `Session.date` still uses it, so `date` imports pandas), and build results rows with `native=True` scalars; `tests/unit/test_polars_without_pandas.py` guards it in a fresh interpreter. `session.drivers`/`drivers_df`/`results` are in classification order: `Session._driver_rows_info` keeps the upstream `drivers.json` order when it already is a classification and otherwise rebuilds it from the laps table (`_summarize_laps_for_classification`, one pass over the few needed columns, either backend); missing car numbers are backfilled from the same summary. `gp`/`session` attributes stay URL-encoded (CDN paths); `event_name`/`session_name` are the decoded forms for messages and error context. Its fetch seams `Session._fetch_from_cdn(_fast)`/`_fetch_json(_unvalidated)` are thin delegates into `payload_loader.py`, kept as one override seam for older tests. `t0_date`, `session_start_time`, `track_status`, `session_status`, `session_info` and `total_laps` read the session's `session_info.json` (fastf1's live-timing TrackStatus/SessionStatus/SessionInfo/LapCount values, published per session from 2018; `Session._session_info_file`, fetched once on first use and memoised in `_session_state`, parsed pandas-free by the `file_*` helpers of `core_utils/session_state.py`); without the file they fall back to the derivations from the race-control messages, the laps and the schedule (and a null `t0_date` in the file to the laps). On a polars session `t0_date`/`session_start_time` are stdlib `datetime`/`timedelta` (`None` when unknown) and the derived `session_info` is built from `_event_row()` (`_derived_session_info_native`), so none of them imports pandas; pandas sessions keep `pd.Timestamp`/`pd.Timedelta`/`NaT`. Tests that build an in-memory `Session` and read these properties stub `_fetch_json` (missing file -> `DataNotFoundError`) so nothing reaches the network. Pickling (Nemea NM12): `Session.__getstate__` keeps the identity, the loaded tables (`_PICKLED_DATA`; add a new loaded table there), the Ergast classification, `session_info.json` and the user's attributes, never telemetry, locks or the payload loader; `__setstate__` runs `Session.__init__` and puts the data back. `cache.hand_over_cache` commits the pending writes (it waits for the background frame writers) and names the cache directory, which `cache.adopt_cache` opens in a new process that has no cache open or configured; a forked child opens its own connection. A pickled polars `Laps`, `Telemetry` or results frame has no session (`_TIF1Frame` has no `__getstate__`); `PolarsLap`, `PolarsDriver` and `Session` keep it.
++- `models.py` is the canonical model module: `Laps`, `Lap`, `Telemetry`, `Driver`, `SessionResults`, `DriverResult`, plus the `TelemetryProvider` protocol (the backend-neutral `CircuitInfo` and `LazyTelemetryDict` live in the pandas-free `models_shared.py` and are re-exported) — the narrow (mostly private) session seam the models consume. `Session` satisfies it structurally; tests can use in-memory fakes. `models.py` must never import `core.py` at runtime (import cycle). The driver and team picks (`pick_driver(s)`, `pick_team`, `pick_teams` with one name) read their masks from the category codes (`Laps._category_mask`, computed per call, so nothing to invalidate) and copy the rows as one slice when they are one run (`_rows`, `_run_rows`; Nemea NM9). Keep that copy: copy-on-write does not protect the arrays of masked and category columns, so an edit of `picked["WindDirection"].to_numpy()` would reach `session.laps` through a bare slice.
++- `models_polars.py` holds the polars-native classes (`PolarsLaps`, `PolarsLap`, `PolarsTelemetry`, `PolarsSessionResults`, `PolarsDriverResult`, `PolarsDriver`, the `.f1` namespace). Its hot paths (every `pick_*`, the slices, `Laps.telemetry`, `merge_channels`, `add_distance`, `fill_missing`, `get_weather_data`, `split_qualifying_sessions`, the results frame) run on numpy masks and column gathers on a cloned `_df` instead of query plans (a plan costs ~0.5 ms, the first of a process ~7 ms); only rare inputs (non-ASCII qualifying labels, fractional lap numbers, tied status times) take the expression path. Keep new methods off the query engine. The selections never import numpy (Gortyn G4): every `PolarsLaps.pick_*`, `iterlaps(require=...)`, the results lookup behind `get_driver` and `PolarsDriver.get_lap` filter with Boolean Series masks (`_filled` is `fill_null` through `zip_with`, `_present_series`/`_valid_series`/`_isin_series`/`_text_test_series`/`_first_true`, ~20-row results on Python lists), each as fast as the numpy mask with numpy loaded. The common `PolarsTelemetry` arithmetic does not import numpy either (unsorted or null clocks in `merge_channels`/`slice_by_time(interpolate_edges=True)` still do; `add_track_status` and `get_weather_data` do not, Mycenae M8; Naxos N3: numpy plus the `numpy.ma` that polars' ndarray conversion imports were ~120 ms of the polars notebook's analysis): `add_distance`/`add_differential_distance`/`add_relative_distance` divide by full-length Series (a division by a scalar is a multiplication by its reciprocal in polars, 1 ulp off numpy) and sum with `itertools.accumulate` (numpy's `cumsum` is sequential); `slice_by_*`, `merge_channels` (`_nearest_rows`) and `fill_missing` use Boolean Series masks, `bisect` and list kernels, numpy only above `_LIST_KERNEL_MAX_ROWS` rows or above 4096 once `numpy.ma` is loaded (`_numpy_kernels`; both give the same values); `fill_missing`'s interpolation and `resample_channels(rule=)` run without query plans on frames up to `_EAGER_RESAMPLE_MAX_ROWS` (`_resample_eager`, `_linear_fill`: polars' `interpolate` is `low + step * ((high - low) / steps)`, a bin's mean a Kahan sum in row order, the plan's `join_asof` takes the last of equal timestamps). The resampler's query plan is not deterministic at the ulp level (on some frame sizes its grouped mean adds a bin's rows plainly in a thread-dependent order), so the eager resampler matches it on every bin of at most two rows and is within an ulp or so of it elsewhere, as the plan is of itself. The common telemetry reads of a polars process never import numpy either (Elis E6: ~55 ms): `pick_driver`, the one-driver lap join (`_join_one_driver_laps`), `split_qualifying_sessions`, `core._fastest_laps_polars` and the lap clock (`Session._lap_start_lookup`, lists) run on eager Series kernels (comparisons, `&`/`|`, `not_`, `filter`, slices, `Series[Series]`, never `fill_null`/`is_null`/`arg_true`/`cum_*`/`search_sorted`, which are query plans) or Python lists; `_filter_rows` takes a numpy or a Boolean Series mask (nulls drop, used as one chunk); a lone lap's payload is decoded with orjson while numpy is not imported (`json_utils.decode_one_telemetry_payload`) and built by `helpers._polars_list_telemetry_frame`, which returns `_UNHANDLED` for anything outside its clean cases so the numpy builder answers exactly as before. `_TIF1Frame.to_pandas` (laps, telemetry, results) and `backend_conversion.polars_to_pandas` pass `use_threads=False` up to `SERIAL_TO_PANDAS_MAX_ROWS` (100,000) rows, where pyarrow's thread pool is no faster (Nemea NM8); an explicit `use_threads` of the caller of `to_pandas` wins, and a plain polars frame keeps polars' own method. A pandas session never imports this module.
+ - `session.py` is a thin re-export shim pointing into `core.py`.
+ - `io_pipeline.py` and `lap_ops.py` were removed (pass-through shims); internal helpers live in `core.py`/`core_utils/`.
+ - `payload_loader.py` is the single payload-loading pipeline: `PayloadLoader.get` (session memo -> SQLite cache -> fetch -> validate -> memo/cache write-back), `fetch_from_cdn(path, fast=)` (retry/backoff unless `fast`), async `get_many` (delegates to `fetch_multiple_async`), and `get_url` + thread-safe `get_url_loader()` for absolute-URL payloads (used by `events.py`). HTTP goes through injectable `HttpTransport` implementations (`NiquestsTransport` in production, `InMemoryTransport` in tests). Validation failures always raise — no patched-callable escape hatch (the old `__code__`-sniffing test-compat machinery was removed).
+@@ -27,24 +27,24 @@ Architecture:
+ - `events.py` has two schedule backends: f1schedule (2018+, vendored + live) and Ergast (`data/schedules/ergast/schedule_{year}.json`, compact `events.json` copies vendored by `tools/vendor_ergast_schedules.py`; the current season is fetched live from Stats with a TTL). `backend=None` picks f1schedule from 2018 and Ergast before; `"fastf1"`/`"f1timing"` mean f1schedule, `"ergast"` the Ergast table. Every schedule carries `CircuitId`/`CircuitName`/`CircuitLatitude`/`CircuitLongitude`/`EventUrl`/`CircuitUrl` (joined by round from the packaged Ergast file, never a request). `Event`/`EventSchedule` carry their `backend`; `get_events_remaining`, `get_testing_event`, `get_testing_session` and `is_testing()` exist.
+ - Unit tests keep `ergast_results` off (conftest) because the merge reaches a CDN; the `ergast_offline` fixture routes the loader and Jolpica client through `tests/fixtures/ergast/` (real Stats and Jolpica payloads) and turns the merge on. `tests/unit/test_ergast_fastf1_compliance.py` compares the flattening with fastf1's and needs `fastf1` installed by hand (`uv pip install fastf1 --no-deps`; it pins pandas below 3).
+ - HTTP via `http_session.py` (niquests session) + `async_fetch.py` (async parallel fetching with niquests); sync and async payload entry points share the CDN fallback loops owned by `cdn.py` (`CDNManager.try_sources` / `try_sources_async`). niquests' OCSP revocation check stays on; `http_revocation_check=False` skips it (120-240 ms per cold process; a security trade-off, so not the default). `ocsp_cache.py` (Elis E3) makes the kept check cheaper: `_create_session` loads `qh3._hazmat` without the `qh3` package `__init__` (the QUIC stack, ~30 ms) and restores the GOOD verdicts earlier processes persisted (SQLite `json` row `tif1/ocsp_verdicts`, at most 8, re-validated, honouring `nextUpdate` and a 7-day cap) into niquests' `InMemoryRevocationStatus` through its pickling contract; new GOOD verdicts are re-authenticated against their issuer and written after each connection warm-up and at `close_session` (`http_revocation_cache=False` turns the persistence off). `get_session` probes the cache (`_preconnect_cdn`; an Ergast-only season counts as cached when the Stats tier holds its classification, `Cache.has_json_entry`) before the session imports pandas/polars; an uncached session starts `first_wave.py` there (Elis E2/E9): daemon threads fetch the first-wave files (`_FIRST_WAVE_PATHS`) over `http.client` + `ssl` (trust store `wassima.generate_ca_bundle()`, niquests' User-Agent and gzip, ALPN http/1.1) while pandas/polars imports, and the fetch pipeline takes each body once (`take`, bounded). Single sync requests (`NiquestsTransport.get_json`) and the first telemetry wave (`async_fetch._stdlib_served`, `first_wave.bridge_open`; bridge requests bounded by `cdn_hedge_max_delay`, never hedged) ride the kept-alive stdlib connections until niquests has a session whose warm-up connected; the bridged request past `first_wave.BRIDGE_WARM_AFTER` (80, more than one driver's laps) starts the niquests import + `warm_connections` in a daemon thread (`warm_niquests`), so a one-driver wave runs on the stdlib alone (Naxos N8: the warm-up never finished before such a wave did, and its ~120-145 ms of import CPU under the GIL slowed the wave's receive threads) and a longer wave moves to niquests as before (starting it earlier, at the first-wave handover, measured slower). Anything but a `200` with a JSON object goes to niquests (CDN fallback, 403/404, retries and hedging unchanged). A process with no niquests session builds the same stdlib client on demand for its single sync requests (`first_wave.ensure_client`, Corinth C4): the current season's f1schedule calendar (cold `get_session`, and the background refresh past `schedule_ttl_hours`) and the Ergast Stats files past `ergast_ttl_hours` no longer import niquests or download raw.githubusercontent.com's ~250 KB CRL (~0.2 s, under the GIL beside the pandas import when refreshing); the unit suite turns it off (`first_wave._on_demand`, conftest). The stdlib requests skip niquests' OCSP check (documented); the Ergast tier's Stats files ride them too while niquests has no session (`first_wave.standalone_client`: the wave's client, else one of its own that never opens the telemetry bridge; `payloads._stdlib_get_json`: a `404`/`403` there is final, anything else but a `200` JSON object goes to niquests; Corinth C3); `cdn_first_wave=False` (`TIF1_CDN_FIRST_WAVE`) restores the Olympia pre-connect (niquests imported on the calling thread, `warm_connections` per first-wave path, every request through niquests); a proxy or a missing `wassima` makes the wave's thread warm niquests instead. `close_session` never waits for a session a warm-up thread is still building (exit). A cached session never imports niquests or starts a thread. `session_lookahead.py` (Corinth C1): `get_session` notes every session; when round r of a season follows round r-1 (same session and schedule backend) it fetches round r+1's session-level files (the ones round r-1 fetched over the network, recorded by `note_fetch` in the `CDNManager.try_sources*` loops; never telemetry) and the Stats classification (`note_classification` in `_load_ergast_payload`; also this round's when not slotted yet) into first-wave slots (`first_wave.prefetch`, the wave's kept-alive stdlib connections, one thread start on the caller), which the next load takes through `pending`/`take`; one round ahead, nothing for cached or not-yet-started sessions, off with `session_lookahead=False` (`TIF1_SESSION_LOOKAHEAD`), offline/CI mode or without `cdn_preconnect`.
+-- Cache in `cache.py` (all tiers: `LRUCache` (the single LRU impl), SQLite `Cache` with kind-based `get_entry`/`set_entry`/`invalidate`, pending writes are committed by a one-shot daemon thread 0.5 s after the first (`_commit_later`, never in a forked child: `_connection_pid`), so an idle process does not keep the write lock (Mycenae M17); process-global backend lap caches `get_backend_lap_cache`/`clear_lap_cache`, and the per-session `SessionMemo` tier held as `Session._memo`). The materialized telemetry-frame tables are versioned through SQLite `PRAGMA user_version` (`_FRAME_TIER_SCHEMA_VERSION`): bump it whenever the dtype/column contract of a built telemetry frame changes, so stale frames are dropped once and rebuilt from the payload tier. The pandas driver rows of that tier are stored narrowed (`core_utils/frame_narrow.py`, row magic `TF1\x03`: the nanosecond clocks as `int32` milliseconds or deltas from `SessionTime`, `Int64` channels and the `DriverAhead` codes as `int8`, every encoding verified by a round trip before it is stored) and widened in place in the decompression worker, so every reader of driver blobs is unchanged and un-narrowed rows still read; The polars tier's per-driver Arrow IPC rows (`telemetry_frames_pl_ipc`, written by polars' eager stream writer in the background frame writer: `_ipc_file_from_stream` adds the file footer and removes the LZ4 checksums, pyarrow's writer is the fallback for an unknown layout, Mycenae M12) are read by pyarrow when it is already imported (`_ipc_reader_prefers_arrow`, faster in-process) and otherwise by polars: one to three drivers through the extension's eager IPC stream reader on the bytes past the file magic (`_read_polars_ipc_row`, ~2x `pl.read_ipc`; it holds the GIL, but its decode is short: in the pooled read of four or more drivers each worker reads its own row on a D9 reader connection, `_read_polars_tier_row`, Mycenae M11; `pl.read_ipc` is only the fallback for a row the stream reader rejects), so a warm polars session never imports pyarrow (its `DriverAhead` codes become a `String` column through a polars gather, `helpers._polars_strings_from_codes`). CDN fallback in `cdn.py` (jsDelivr primary, Hugging Face buckets fallback, StaticDelivr as last-resort backup, never raw.githubusercontent.com); `CDNSource.format_repo_url`/`serves` and `CDNManager.try_sources_repo` serve repositories outside the per-year layout (the Stats repository; Hugging Face is skipped for it; the Ergast tier is sync-only, fanned out through a thread pool in `payloads.stats_payloads`).
++- Cache in `cache.py` (all tiers: `LRUCache` (the single LRU impl), SQLite `Cache` with kind-based `get_entry`/`set_entry`/`invalidate`, pending writes are committed by a one-shot daemon thread 0.5 s after the first (`_commit_later`, never in a forked child: `_connection_pid`), so an idle process does not keep the write lock (Mycenae M17); process-global backend lap caches `get_backend_lap_cache`/`clear_lap_cache`, and the per-session `SessionMemo` tier held as `Session._memo`). The materialized telemetry-frame tables are versioned through SQLite `PRAGMA user_version` (`_FRAME_TIER_SCHEMA_VERSION`): bump it whenever the dtype/column contract of a built telemetry frame changes, so stale frames are dropped once and rebuilt from the payload tier. The pandas driver rows of that tier are stored narrowed (`core_utils/frame_narrow.py`, row magic `TF1\x03`: the nanosecond clocks as `int32` milliseconds or deltas from `SessionTime`, `Int64` channels and the `DriverAhead` codes as `int8`, every encoding verified by a round trip before it is stored) and widened in place in the decompression worker, so every reader of driver blobs is unchanged and un-narrowed rows still read. Rows decompress through pyarrow's lz4 codec on its system memory pool (`_PA_LZ4_POOL`), never into buffers that ask for huge pages (`MADV_HUGEPAGE`; pyarrow's default pool asks too): on fragmented memory the kernel stalls in each 2 MB page fault (Nemea NM1). A damaged row is a cache miss (`_decompress_row`, `get_laps_frame`). The polars tier's per-driver Arrow IPC rows (`telemetry_frames_pl_ipc`, written by polars' eager stream writer in the background frame writer: `_ipc_file_from_stream` adds the file footer and removes the LZ4 checksums, pyarrow's writer is the fallback for an unknown layout, Mycenae M12) are read by pyarrow when it is already imported (`_ipc_reader_prefers_arrow`, faster in-process) and otherwise by polars: one to three drivers through the extension's eager IPC stream reader on the bytes past the file magic (`_read_polars_ipc_row`, ~2x `pl.read_ipc`; it holds the GIL, but its decode is short: in the pooled read of four or more drivers each worker reads its own row on a D9 reader connection, `_read_polars_tier_row`, Mycenae M11, with at most one worker per CPU, while the calling thread cuts each driver's laps from that driver's own frame, `_cut_polars_laps`, Nemea NF4: no `pl.concat`, which starts polars' thread pool; `pl.read_ipc` is only the fallback for a row the stream reader rejects), so a warm polars session never imports pyarrow (its `DriverAhead` codes become a `String` column through a polars gather, `helpers._polars_strings_from_codes`). CDN fallback in `cdn.py` (jsDelivr primary, Hugging Face buckets fallback, StaticDelivr as last-resort backup, never raw.githubusercontent.com); `CDNSource.format_repo_url`/`serves` and `CDNManager.try_sources_repo` serve repositories outside the per-year layout (the Stats repository; Hugging Face is skipped for it; the Ergast tier is sync-only, fanned out through a thread pool in `payloads.stats_payloads`).
+ - Config in `config.py` (singleton Config class, env vars + `.tif1rc` file support).
+-- Retry/circuit-breaker in `retry.py`; event schedule in `events.py` + `schedule_schema.py` (the pandas `Event`/`EventSchedule` classes live in `event_frames.py`, imported lazily so schedule lookups never import pandas; their public path stays `tif1.events`). Event-name resolution order: exact name (case-insensitive) → per-season alias table `EVENT_NAME_ALIASES` in `core_utils/constants.py` (circuit/city/country names; an alias whose event is not on that season's calendar raises instead of falling through) → fuzzy matching (`fuzzy.py`), which must score at least `_FUZZY_MIN_SCORE` (70) in `events.py`; below that `FuzzyMatchError` (an `EventNotFoundError`) is raised instead of loading the closest event. Testing events match by their exact name only (never through an alias or fuzzy match). Testing events of one season that share a name (2026's two "Pre-Season Testing" weeks) are numbered in date order by `_convert_f1schedule_year` (`Pre-Season Testing 1`/`2`, the data repositories' folder names; the event name is the CDN folder and the key of every schedule lookup, so a shared name made the second test overwrite the first); the shared name resolves to the first through the payload's `name_aliases`, as fastf1's first-match search does. A non-string `gp` (int, numpy int, whole float) is a round number; a session identifier that `float()` accepts is session N (1-5), and 2021/22 "SQ" means the Sprint. Resolution is pandas-free (`_resolve_event_name` / `_resolve_event_round` on the schedule payload, one vendored season loaded per year) and memoized per (query, exact_match) on the season's schedule record, so `get_session` resolves once (`Session(..., _event_resolved=True)`). Add an alias rather than tuning the fuzzy scorer when a name resolves wrongly.
++- Retry/circuit-breaker in `retry.py`; event schedule in `events.py` + `schedule_schema.py` (the pandas `Event`/`EventSchedule` classes live in `event_frames.py`, imported lazily so schedule lookups never import pandas; their public path stays `tif1.events`; `event_polars.PolarsEvent` is the pandas-free event of a polars session, and `get_event()` returns the pandas `Event` always). Event-name resolution order: exact name (case-insensitive) → per-season alias table `EVENT_NAME_ALIASES` in `core_utils/constants.py` (circuit/city/country names; an alias whose event is not on that season's calendar raises instead of falling through) → fuzzy matching (`fuzzy.py`), which must score at least `_FUZZY_MIN_SCORE` (70) in `events.py`; below that `FuzzyMatchError` (an `EventNotFoundError`) is raised instead of loading the closest event. Testing events match by their exact name only (never through an alias or fuzzy match). Testing events of one season that share a name (2026's two "Pre-Season Testing" weeks) are numbered in date order by `_convert_f1schedule_year` (`Pre-Season Testing 1`/`2`, the data repositories' folder names; the event name is the CDN folder and the key of every schedule lookup, so a shared name made the second test overwrite the first); the shared name resolves to the first through the payload's `name_aliases`, as fastf1's first-match search does. A non-string `gp` (int, numpy int, whole float) is a round number; a session identifier that `float()` accepts is session N (1-5), and 2021/22 "SQ" means the Sprint. Resolution is pandas-free (`_resolve_event_name` / `_resolve_event_round` on the schedule payload, one vendored season loaded per year) and memoized per (query, exact_match) on the season's schedule record, so `get_session` resolves once (`Session(..., _event_resolved=True)`). Add an alias rather than tuning the fuzzy scorer when a name resolves wrongly.
+ - Validation (pydantic) in `validation.py`; errors in `exceptions.py` (hierarchy rooted at `TIF1Error`).
+ - Types in `types.py`: TypedDicts (LapDataDict, TelemetryDataDict, etc.), Literals (SessionType, BackendType, CompoundType).
+-- Shared helpers in `core_utils/`: `constants.py` (column names, rename maps), `gc_control.py` (stdlib-only `suspend_gc`: cyclic GC off for an allocation burst; `promote=True` ends it with `gc.freeze(); gc.unfreeze()`, an O(1) move of the burst's survivors into the oldest generation on GIL builds of CPython with the generational collector (`generational_gc`: 3.11-3.13, 3.14.5+, 3.15 from its first beta; 3.14.0-3.14.4 and the 3.15 alphas ran an incremental collector, 3.16+ stays off until measured), used by the read-side frame builds and by the first import of pandas/numpy/polars/`tif1.core` through `lazy_import.import_promoted`; skipped when the process froze objects itself), `helpers.py` (DataFrame utils, validation; pandas-free at import), `pandas_blocks.py` (the pandas block assembly and its import-time probes, pandas sessions only), `json_utils.py` (JSON parsing), `backend_conversion.py` (pandas↔polars), `resource_manager.py`, `session_state.py` (weather, race-control, track-status and session-status tables built from whole columns via `to_numpy()` on either backend, never per-value casts or a polars query plan), `driver_laps.py` (exact column-by-column laps frame builds for one driver and for a whole first session load, `build_laps_frame`, falling back to the generic pipeline when a column is not reproducible; it imports pandas, so `core.py` imports it lazily inside `_pandas_laps_from_merged`: `tests/unit/test_polars_without_pandas.py` guards that), `frame_codec.py`/`frame_narrow.py` (frame tier rows), `telemetry_stream.py` (`PriorityFetchStream`: the cold `load(telemetry="lazy")` waves run on one event loop in a daemon thread, the laps a caller waits for first, each key fetched once; once the waves follow laps-row order (`Session._lazy_lookahead_next`), the next `lazy_telemetry_lookahead` drivers fill the free slots; `fetch_all_laps_telemetry` closes it and memoizes its payloads; interpreter exit cancels its requests in flight through a `threading._register_atexit` hook).
++- Shared helpers in `core_utils/`: `constants.py` (column names, rename maps), `gc_control.py` (stdlib-only `suspend_gc`: cyclic GC off for an allocation burst; `promote=True` ends it with `gc.freeze(); gc.unfreeze()`, an O(1) move of the burst's survivors into the oldest generation on GIL builds of CPython with the generational collector (`generational_gc`: 3.11-3.13, 3.14.5+, 3.15 from its first beta; 3.14.0-3.14.4 and the 3.15 alphas ran an incremental collector, 3.16+ stays off until measured), used by the read-side frame builds and by the first import of pandas/numpy/polars/`tif1.core` through `lazy_import.import_promoted`, which waits for a module that another thread is still importing; skipped when the process froze objects itself), `helpers.py` (DataFrame utils, validation; pandas-free at import), `pandas_blocks.py` (the pandas block assembly and its import-time probes, pandas sessions only; `_str_array`/`_str_index` build the `str` columns and the column Index over numpy buffers and pyarrow's system pool, because the first allocation from pyarrow's default pool can stall on fragmented memory, Nemea NF5), `json_utils.py` (JSON parsing), `backend_conversion.py` (pandas↔polars), `resource_manager.py`, `session_state.py` (weather, race-control, track-status and session-status tables built from whole columns via `to_numpy()` on either backend, never per-value casts or a polars query plan), `driver_laps.py` (exact column-by-column laps frame builds for one driver and for a whole first session load, `build_laps_frame`, falling back to the generic pipeline when a column is not reproducible; it imports pandas, so `core.py` imports it lazily inside `_pandas_laps_from_merged`: `tests/unit/test_polars_without_pandas.py` guards that), `frame_codec.py`/`frame_narrow.py` (frame tier rows), `telemetry_stream.py` (`PriorityFetchStream`: the cold `load(telemetry="lazy")` waves run on one event loop in a daemon thread, the laps a caller waits for first, each key fetched once; once the waves follow laps-row order (`Session._lazy_lookahead_next`), the next `lazy_telemetry_lookahead` drivers fill the free slots; `fetch_all_laps_telemetry` closes it and memoizes its payloads; interpreter exit cancels its requests in flight through a `threading._register_atexit` hook).
+ - Columnar telemetry files (Gortyn G3, Naxos N7, `design/TELEMETRY_COLUMNAR_FORMAT.md`): `core_utils/columnar_telemetry.py` encodes/decodes `{driver}/tel.v2.{first}.bin` (ten laps per file, `first` = 1, 11, 21...; typed columns in one zstd frame; the channels fastf1 and the data pipeline derive from others are stored as the ULP distance to a prediction computed with IEEE `+ - * /` only (no libm, no FMA): fastf1's merge interpolates over float64 nanosecond dates of millisecond timestamps, so with a per-lap start date (`dates`, searched mod 512 ns) `numpy.interp` (car channels at the position rows) and a quadratic interpolating spline (`x`/`y`/`z` at the car rows, `distance` at the position rows) reproduce them, plus `distance`'s integration, `rel_distance`, and the pipeline's `acc_x/y/z` (fdlibm `atan2` spelled out); ~85% fewer bytes than the gzipped lap JSON; decoded laps equal the native decoder's mapping bit for bit). The predictions run in `tif1_native.tel_integ`/`tel_accx`/`tel_lateral`/`tel_spline`/`tel_interp`/`tel_apply` (`native/src/telcols.rs`, GIL released) when the installed build has them (`json_utils.NATIVE_TEL_*`), else in their numpy twins; both must stay bit-identical (`tests/unit/test_columnar_telemetry.py`), and changing a prediction is a format version bump. `tif1_native.tel_decode_file` (`native/src/telfile.rs`, Corinth C8) decodes a whole file body in one call with the GIL released (the fetch pool then decodes files in parallel; race one thread ~300 vs ~470 ms column by column), mirroring `decode_driver_file` step for step and sharing a lap's spline basis between `x`/`y`/`z` when their points match; anything it does not take is a `ValueError` and the column-by-column decoder decides. Keep the two decoders in step (the tests compare them). The reader asks for the files only when every kernel is installed (`json_utils.native_columnar_decoder_available()`; the numpy decoder is ~6x slower per file). `async_fetch` asks for them on cold waves only (a batch with two or more laps of a driver, or the lazy stream's requests with `driver_files=True`; a lone lap keeps its JSON): one download per file per process in the fetch pool (`_driver_file_future`), shared by the wave's lap requests on any event loop, through `HttpTransport.get_bytes` (`NiquestsTransport`, `InMemoryTransport`). Missing (a 404 on the primary CDN, remembered in `missing_payloads` and ending probes for that session in-process), unreadable, failing or lap-less files fall back to the lap JSON. Path helpers live in the numpy-free `constants.py` (`columnar_chunk_first_lap`, `columnar_file_path`). Off with `telemetry_columnar=False` (`TIF1_TELEMETRY_COLUMNAR`), validated telemetry, offline and Pyodide. The data pipeline runs `tools/data/encode_driver_telemetry.py` (`--verify`, needs `tif1-native`).
+ - Session bundles (Corinth C10, `design/SESSION_BUNDLE_FORMAT.md`): `{year}/{gp}/{session}/session.v1.bin` carries a session's small files byte for byte in one zstd frame (`drivers.json`, `session_laptimes.json`, `session_info.json`, `weather.json`, `rcm.json`, plus the Stats season index and the session's classification under their `stats/...` cache keys, and an `absent` list). Codec in the numpy-free `core_utils/session_bundle.py`; reader `session_bundle.py` behind `session_bundle` (default False until published, `TIF1_SESSION_BUNDLE`): the first fetch of any member downloads the bundle once per process (a future in the fetch pool shared by `fetch_json_async`, `PayloadLoader.fetch_from_cdn` and the Ergast thread; a cold `get_session` asks for it in the stdlib first wave instead of the two first-wave files, `first_wave.take_status`), members are parsed and validated as fetched files, an absent member raises `DataNotFoundError` with the missing verdict, a background writer fills the payload tier as the file fetches would, and `ErgastPayloadLoader._read_entry` takes a Stats entry aged from the bundle's `built_at` (current-season TTL unchanged). A primary-CDN 404 is remembered in the missing tier and the files follow. Encoder `tools/data/encode_session_bundle.py --verify`; cold A/B harness `tools/perf/corinth_c10_cold_local.py` (TLS local CDN).
+ - Rust decoder `tif1-native` (`native/`, pyo3 abi3; from 0.11.1 a dependency on CPython Linux/macOS/Windows x86_64/arm64 through the `pyproject.toml` marker, pure-Python fallback elsewhere; `tests/unit/test_pyproject_markers.py` pins the marker to the wheel matrix of `native.yml`): `json_utils.decode_telemetry_payload` uses it when importable (`TIF1_DISABLE_NATIVE=1` turns it off). Numeric channels come back as numpy arrays and `DriverAhead` as a `json_utils.DictionaryChannel` (int32 codes into a category list, `tolist()` gives the orjson list); every consumer of a telemetry payload accepts list, ndarray and DictionaryChannel channels (`helpers._TELEMETRY_CHANNEL_TYPES`, `_channel_list`) and must build frames identical to the orjson lists (`tests/unit/test_native_decoder.py`). `.github/workflows/native.yml` builds and tests the wheels (abi3 only, no free-threaded wheels; Linux glibc/musl, macOS universal2, Windows x64/arm64; sdist) and uploads only from a manual dispatch; the CI `native` job reruns the unit suite with the extension built from the commit.
+ - Optional polars backend: lazy-loaded, gate behind `_ensure_polars_available()` in `core.py`.
+-- CLI (typer + rich) in `cli.py`; Jupyter support in `jupyter.py`; plotting in `plotting.py`. `tif1.charts` resolves its functions and submodules lazily (`_EXPORTS`), so importing it loads neither pandas nor pyplot; `charts/_hull.py` returns Qhull's 2-D hull edges in Qhull's order, or `None` when rounding decides (`plot_gg_diagram` then imports scipy); `charts/lap_times.py` draws seaborn's violins, swarms and heatmap with matplotlib and leaves only other compounds and frames to seaborn. A chart that needs label or swarm positions calls `_common.lay_out(fig)`, never `canvas.draw()` (it rasterizes the figure) nor `draw_without_rendering()` (72 dpi under a pdf/svg/ps `savefig.format`) (Mycenae M1-M4). The CLI's session commands (`results`, `drivers`, `fastest`) load polars sessions when polars is installed (`_session_lib`; pandas otherwise) and print the same text either way: polars durations are read as int nanoseconds and summed as `Timedelta.total_seconds` does, and `fastest` orders tied laps with numpy's quicksort as pandas' `sort_values` does (numpy only when a tie exists). `standings` prints `ergast.standings.standings_rows` (no frame). `tif1.__version__` and the User-Agent read the dist-info `Version` header (`core_utils/dist_version.py`, no `importlib.metadata` import unless the layout needs it). `tools/perf/corinth_c7_cli_parity.py` compares two trees' CLI output byte for byte.
++- CLI (typer + rich) in `cli.py`; Jupyter support in `jupyter.py`; plotting in `plotting.py` (its driver and team lookups read the `results` or `drivers_df` columns of either backend, without pandas on polars); `utils.py` holds the `fastf1.utils` helpers, imports pandas and numpy on the first call that needs them, and reads strict ISO strings with `pd.Timestamp` (Nemea NM6). `tif1.charts` resolves its functions and submodules lazily (`_EXPORTS`), so importing it loads neither pandas nor pyplot; `charts/_hull.py` returns Qhull's 2-D hull edges in Qhull's order, or `None` when rounding decides (`plot_gg_diagram` then imports scipy); `charts/lap_times.py` draws seaborn's violins, swarms and heatmap with matplotlib and leaves only other compounds and frames to seaborn. A chart that needs label or swarm positions calls `_common.lay_out(fig)`, never `canvas.draw()` (it rasterizes the figure) nor `draw_without_rendering()` (72 dpi under a pdf/svg/ps `savefig.format`) (Mycenae M1-M4). The CLI's session commands (`results`, `drivers`, `fastest`) load polars sessions when polars is installed (`_session_lib`; pandas otherwise) and print the same text either way: polars durations are read as int nanoseconds and summed as `Timedelta.total_seconds` does, and `fastest` orders tied laps with numpy's quicksort as pandas' `sort_values` does (numpy only when a tie exists). `standings` prints `ergast.standings.standings_rows` (no frame). `tif1.__version__` and the User-Agent read the dist-info `Version` header (`core_utils/dist_version.py`, no `importlib.metadata` import unless the layout needs it). `tools/perf/corinth_c7_cli_parity.py` compares two trees' CLI output byte for byte.
+ - `fastf1_compat.py` provides fastf1 compatibility shims (e.g. `set_log_level`).
+ - Pyodide (browser) support: `core_utils/runtime.py` owns the runtime facts (`IS_EMSCRIPTEN`, `THREADS_AVAILABLE`, `can_block_on_awaitables()`, `run_sync_in_browser()`, `import_supported_polars()`); every thread/pool start is gated on `THREADS_AVAILABLE` (inline fallback) and the five sync entry points bridge to their coroutine through one helper, `core._run_coroutine_sync` (native: nest_asyncio2 shim + `asyncio.run`; Pyodide: `pyodide.ffi.run_sync` under JSPI, else `AsyncRequiredError`). `browser.py` is the Pyodide transport (`urllib3` for the sync `HttpTransport` seam, `pyodide.http.pyfetch` for the async fan-out via `AsyncHttpTransport`) plus IndexedDB persistence; `payload_loader.default_transport()` picks it on emscripten. `Session.load_async()` is the async twin of `load()`. `pyproject.toml` carries `sys_platform == 'emscripten'` dependency twins (major-only floors) checked against `tools/pyodide_target.json` by `tests/unit/test_pyproject_markers.py`; `tools/pyodide_smoke.mjs` installs the wheel in Node's Pyodide and `tools/pyodide_browser_check.mjs` drives Chrome/Firefox through Playwright (main thread, Web Worker, XMLHttpRequest path, IndexedDB persistence); both run `tools/pyodide_checks.py` (CI job `pyodide-smoke`).
+ - Tests in `tests/` split into `unit/`, `integration/`, `property/`, `benchmarks/`, `perf_gate/` (the CI regression gate; fixtures in `tests/fixtures/perf/`).
+ - Repo layout outside the package: `design/` holds the round plans and reports (`ERGAST_PLAN.md`, `FASTF1_PARITY_PLAN.md`, `project-architecture.md`, the STE100 docs rewrite in `design/docs-ste100/`); `tools/` holds the maintained scripts (Pyodide checks, `ste_check.py`, `run_doc_examples.py`, `check_code_blocks.py`, `sig_audit.py`, the schedule/circuit vendoring) and `tools/perf/` the perf-round experiments (A/B harnesses, probes, parity gates; run them from the repo root). Keep the root to project metadata and user-facing references (`README.md`, `CHANGELOG.md`, `COMPATIBILITY.md`, `DATA_REFERENCE.md`, `CONTRIBUTING.md`).
+ 
+ Key patterns:
+-- Session.load() accepts `laps`, `telemetry`, `messages`, `weather` to control what data gets fetched. Telemetry is lazy by default (`load_telemetry_lazy=True`, unlike fastf1): `load()`/`telemetry=True` register the laps and fetch nothing; the first read of a driver fetches that driver's laps in one wave (`_ensure_lazy_telemetry`, through `core_utils/telemetry_stream.py` on a cold session), except that on a cold session a driver's first read that asks for one lap fetches that lap's file alone (`_lazy_lone_lap`/`_fetch_lazy_lone_lap`, Naxos N11: payload tier only, its frame is memoized but not written to the frame tier; a failure falls to the per-lap path) and the next read brings the rest; an `iterlaps()` loop marks its drivers with two or more laps as walked (`_note_lazy_telemetry_walk`) so the loop starts with the wave; cached sessions never go lone. On a cached polars session (lazy, or eager when the frame tier holds every lap: `_polars_telemetry_load_pending`, Naxos N2) `load()` reads no driver row; the first `_LAZY_CACHED_LONE_WAVES` (2) waves read their drivers alone, the next reads every pending row, and an `iterlaps()` walk reads all its drivers at once (`_ensure_lazy_telemetry_walk`). `telemetry="eager"` (or `load_telemetry_lazy=False`) is fastf1's eager load, `telemetry=False` registers nothing (per-lap fetches). A telemetry failure is a log warning plus an empty frame at the lap's first access, never an exception; `load()` writes no telemetry to the cache. Tests about the eager pipeline pass `telemetry="eager"`; this behaviour is user-facing and documented in `COMPATIBILITY.md` ("Lazy telemetry in `load()`"), `docs/migration-from-fastf1.mdx` and `docs/concepts/sessions.mdx` (Lazy telemetry): keep them in step with any change to it.
++- Session.load() accepts `laps`, `telemetry`, `messages`, `weather` to control what data gets fetched. Telemetry is lazy by default (`load_telemetry_lazy=True`, unlike fastf1): `load()`/`telemetry=True` register the laps and fetch nothing; the first read of a driver fetches that driver's laps in one wave (`_ensure_lazy_telemetry`, through `core_utils/telemetry_stream.py` on a cold session), except that on a cold session a driver's first read that asks for one lap fetches that lap's file alone (`_lazy_lone_lap`/`_fetch_lazy_lone_lap`, Naxos N11: payload tier only, its frame is memoized but not written to the frame tier; a failure falls to the per-lap path) and the next read brings the rest; an `iterlaps()` loop marks its drivers with two or more laps as walked (`_note_lazy_telemetry_walk`) so the loop starts with the wave; the network path never goes lone on a cached session. Once two lone laps of a cold loop follow each other in laps-row order, and both are fastest laps (`_personal_best_laps`) or have the same lap number, `_queue_lone_lookahead` fetches the same lap of the next 2, then 4, then 8 drivers into `first_wave` slots, the loop's own lap first (Nemea NM10; off with `lazy_telemetry_lookahead=0`, whose other values do not change this window, in offline and CI mode, without threads and when no first wave ran; a loop that stops early leaves at most 8 files unread). On a cached session a driver's first lone lap after `load()` is built from its cached payload, not from the driver's row, and its second lap reads the row (`SessionMemo.single_lap_drivers`): on pandas in `SessionMemo._lone_lap_frame` (not once any row of the session was read, and not for the first lap the row stores, which is how a loop over the laps starts; Nemea NM4), on polars in `models_polars._holds_lone_lap` for `PolarsLap.telemetry` (not in an `iterlaps()` walk with two or more laps of the driver; from the third such driver on the next row read takes every pending row; Nemea NM5). A script that then reads the drivers' other laps pays the payloads and the rows. On a cached polars session (lazy, or eager when the frame tier holds every lap: `_polars_telemetry_load_pending`, Naxos N2) `load()` reads no driver row; the first `_LAZY_CACHED_LONE_WAVES` (2) waves read their drivers alone, the next reads every pending row, and an `iterlaps()` walk reads all its drivers at once (`_ensure_lazy_telemetry_walk`). `telemetry="eager"` (or `load_telemetry_lazy=False`) is fastf1's eager load, `telemetry=False` registers nothing (per-lap fetches). A telemetry failure is a log warning plus an empty frame at the lap's first access, never an exception; `load()` writes no telemetry to the cache. Tests about the eager pipeline pass `telemetry="eager"`; this behaviour is user-facing and documented in `COMPATIBILITY.md` ("Lazy telemetry in `load()`"), `docs/migration-from-fastf1.mdx` and `docs/concepts/sessions.mdx` (Lazy telemetry): keep them in step with any change to it.
+ - Data flows: CDN URL → async HTTP fetch → JSON parse → DataFrame construction → column rename/reorder → cache.
+ - The CDN system fetches from TracingInsights GitHub data repos (per-year repos like `{year}`), served via jsDelivr (primary) with Hugging Face buckets (`huggingface.co/buckets/tracinginsights/{year}`, same repo layout via `/resolve/`) as fallback and StaticDelivr as last-resort backup. A 404 from one CDN falls through to the next; `DataNotFoundError` is raised only when every CDN returns 404.
+ - Exception hierarchy: TIF1Error → DataNotFoundError → {DriverNotFoundError, LapNotFoundError}; TIF1Error → {NetworkError, InvalidDataError, CacheError, SessionNotLoadedError, AsyncRequiredError}. Event-name failures are `ValueError`s outside that tree: ValueError → EventNotFoundError → {FuzzyMatchError → EventNotInSeasonError, ExactEventNotFoundError (also a `KeyError`, an `exact_match` miss)}. `DriverNotFoundError` is also a `ValueError` (fastf1's `get_driver` raises one).
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index e436fb5..9682a16 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -19,22 +19,18 @@ The project uses semantic versioning. Release dates are listed in `YYYY-MM-DD` f
+   `iterlaps`, fastest laps, results) runs in 269 ms instead of 354 ms. A
+   notebook that later resamples or merges telemetry still imports numpy at
+   that point, so its total time is unchanged.
+-- Warm pandas sessions decompress the frame tier's driver rows into
+-  huge-page buffers on Linux with `tif1-native` 0.2.1 (now the minimum
+-  version, see Changed).
+-  `tif1_native.lz4_frame_decompress_into` decodes a row's lz4 frame with
+-  liblz4 (the same decoder pyarrow's codec uses; 2.5% faster than it on the
+-  rows, 1.7x faster than a pure-Rust decoder) and the GIL released, into an
+-  anonymous private mapping advised `MADV_HUGEPAGE` (2 MB pages), instead
+-  of 123 MB of fresh memory zero-filled one 4 KB fault at a time. Fresh
+-  process, 2025 Bahrain race: `fetch_all_laps_telemetry()` takes 26 500
+-  minor faults instead of 56 700, with 93 ms of system time instead of
+-  147-155 ms and no extra user CPU. Per-lap `get_car_data()` over a driver:
+-  27.2 -> 23.1 ms; `laps.pick_driver("VER").telemetry`: 26.1 -> 24.1 ms; the
+-  `iterlaps()` telemetry loop 148 -> 142 ms; the whole `fetch_all` call is
+-  unchanged within noise. Rows under 2 MB, Windows, macOS, Pyodide, THP
+-  `never`, older wheels and `TIF1_DISABLE_NATIVE=1` keep the pyarrow codec.
++- `tif1-native` 0.2.1 has a new function, `lz4_frame_decompress_into`, which
++  decodes an lz4 frame into a buffer of the caller with the GIL released.
+   Building `tif1-native` from source now needs a C compiler as well as Rust.
++  An earlier draft of this entry said that warm pandas sessions use it to
++  decompress cache rows into huge memory pages. That code is gone before any
++  release: rows decompress through pyarrow's lz4 codec into memory of the
++  system allocator, with no request for huge pages. When the memory of the
++  computer is fragmented, Linux stops the process in each huge-page fault to
++  move memory: the 20 driver rows of a race took 633 ms with huge pages and 83
++  ms without (laptop). When free huge pages are plentiful they are a little
++  faster: a `car_data` loop over 20 drivers takes 162 ms without them instead
++  of 152 ms (test server).
+ - A warm polars session no longer imports pyarrow when the legacy
+   per-lap frame table has no rows for the laps it wants. The empty lookup
+   loaded the lz4 codec anyway (~110 ms of pyarrow and numpy imports).
+@@ -320,6 +316,49 @@ of both backends is unchanged (133 pandas, 131 polars).
+   `get_fastest_lap_tel_async()` takes 12 ms instead of 137 ms the first time
+   and `load_async()` 8 ms instead of 14 ms (pandas 32 -> 21 ms).
+ 
++### Performance — Nemea series (2026-12-24)
++
++Whole-process or per-call medians on the 2025 Bahrain race, from a test
++server with a warm cache unless a line says otherwise. "Laptop" marks numbers
++measured on a laptop only. The gains overlap, so do not add them up.
++
++- After `load()` on a cached pandas session, a driver's first lap is built from
++  its own cached payload instead of the row with all laps of the driver. The
++  fastest lap of all 20 drivers: 104 -> 68 ms, peak memory 391 -> 157 MB
++  (qualifying 58 -> 47 ms). The cost: a script that then reads the drivers'
++  other laps takes about 22 ms longer.
++- The same on polars for `lap.telemetry` (laptop numbers): 129 -> 61 ms, peak
++  memory 355 -> 83 MB. The cost is 23-37 ms if the script then reads the
++  drivers' other laps.
++- On an empty cache, a loop over the drivers after `load()` that reads the
++  fastest lap of each, or the same lap number of each, now fetches the next
++  2, then 4, then 8 laps ahead. The loop must follow the driver order of the
++  laps table, which is usually that of `session.drivers`. Whole process, 20 drivers, real CDN: pandas
++  1182 -> 670 ms, polars 1024 -> 431 ms (faster in 4 of 5 pairs each). There
++  is no clear difference for up to three drivers. The cost: a loop that stops
++  early leaves up to 8 files of about 60 KB unread.
++- `laps.pick_drivers(d).pick_fastest()` on pandas is about 3 times faster: a
++  loop over 20 drivers takes 3.7 ms instead of 12.4 ms.
++- Without `load()`, selecting a driver's fastest lap and reading its telemetry
++  on a cached pandas session takes 4.4 ms instead of 6.7 ms. The time of the
++  whole script does not change measurably.
++- An `iterlaps()` loop that reads the telemetry of a race on a cached polars
++  session is about 7% faster on 4 cores (whole script 255 -> 236 ms), and peak
++  memory is about 25 MB lower there. One read of a whole race gains less.
++- `to_pandas()` of polars laps no longer starts pyarrow's thread pool: the first
++  call takes 153 ms instead of 185 ms (most of it is imports), later calls 1.2
++  ms instead of 3.6 ms.
++- `session.event` on a polars session no longer imports pandas (see Changed):
++  the first read takes 1 ms instead of 360 ms, and a script that draws one
++  chart title 281 ms instead of 626 ms (laptop).
++- `import tif1.utils` no longer imports pandas and numpy: 0.4 ms instead of 161
++  ms in a polars script. `to_datetime` reads an ISO string without pandas'
++  format detection (1,000 strings: 136 -> 1 ms; one call gains nothing), and
++  repeated `delta_time` calls on polars laps are about 40% faster (3.9 -> 2.3
++  ms).
++- A polars script that reads laps and results no longer loads the shared
++  model module, about 3 ms less start-up work.
++
+ ### Changed
+ 
+ - **`session.load()` no longer fetches telemetry by default** (different
+@@ -381,8 +420,8 @@ of both backends is unchanged (133 pandas, 131 polars).
+ - The perf gate's `notebook` workload loads with `telemetry="eager"`, the
+   path its baseline was measured on.
+ - Dependencies: the `tif1-native` requirement is now `>=0.2.1,<0.4`
+-  (`uv.lock` 0.2.0 -> 0.2.1). 0.2.1 is the release with the liblz4 decoder
+-  and the huge-page buffers above. The `tel.v2` decoder kernels
++  (`uv.lock` 0.2.0 -> 0.2.1). 0.2.1 is the release with
++  `lz4_frame_decompress_into`, which `tif1` itself no longer calls. The `tel.v2` decoder kernels
+   (`tel_integ`, `tel_accx`, `tel_lateral`, `tel_spline`, `tel_interp`,
+   `tel_apply`) are in `native/` (crate version 0.3.0) but not released:
+   they ship in `tif1-native` 0.3.0, and until it is installed the columnar
+@@ -401,6 +440,59 @@ of both backends is unchanged (133 pandas, 131 polars).
+   `iterlaps()` loop shows the laps as they were when the loop started, also in
+   `lap.frame`.
+ 
++- **`session.event` on a polars session is a `tif1.PolarsEvent`**, not the
++  pandas `Event`. The labels, their order, `event["EventName"]`,
++  `event.EventName`, `event.get()`, `in`, iteration over the values, the
++  printed text and the `get_session*` methods are the same.
++  `event.to_pandas()` returns the pandas `Event`. Pandas sessions and
++  `tif1.get_event()` do not change, and `session.date` is still a
++  `pd.Timestamp`. What differs:
++  - Dates are `datetime` (they were `pd.Timestamp`), the difference of two is
++    a `timedelta`, and a missing date is `None` (it was `NaT`).
++  - `isinstance(event, pd.Series)` and `isinstance(event, tif1.events.Event)`
++    are `False`. `isinstance(event, collections.abc.Mapping)` is `True`, but
++    iteration gives the values: use `keys()`, `items()` or `dict(event)`.
++  - `event == other` gives one bool, and `if event:` is true (it raised
++    `ValueError`).
++  - `keys()` and `index` are not a `pd.Index`, and `values` is a method. A
++    list of labels gives a `dict`, which iterates over the labels. A slice of
++    labels raises `KeyError`.
++  - The event is read-only.
++  - `pd.Series(event)` has no name, and the rows of `pd.DataFrame([event])`
++    are numbered from 0.
++  - `pd.DataFrame(event)`, `pd.isna(event)`, `np.asarray(event)`, `pd.concat`
++    and the Series methods (`.loc`, `.iloc`, `.isna()`, `.copy()`, ...) raise
++    an error.
++  - A pickled event loads as a `PolarsEvent`.
++- `to_pandas()` of polars laps, telemetry and results converts frames of up to
++  100,000 rows on one thread. `to_pandas(use_threads=True)` restores the thread
++  pool. The plain polars frames that `filter` and `select` return keep polars'
++  own method.
++- `lazy_telemetry_lookahead=0` also turns off the one-lap fetches ahead of a loop
++  over the drivers. The other values do not change them.
++
++### Fixed (Nemea series)
++
++- A `Session`, one of its laps or drivers, and the laps and results of a pandas
++  session can be pickled, so they work as arguments of `multiprocessing` and
++  other process pools. They raised `TypeError` before. A pickled object brings its session with the laps table
++  (433 KB on pandas and 535 KB on polars for one lap of a race), but no
++  telemetry: the other process reads that from the same cache directory, or
++  fetches it. A pickled polars `session.laps`, results or telemetry frame loses
++  its session, and its laps then give empty telemetry: send the `Session`, a
++  `PolarsLap` or a `PolarsDriver`. `copy.deepcopy(session)` gives an independent
++  session.
++- The driver and team lookups of `tif1.plotting` (`get_driver_color`,
++  `list_team_names`, ...) raised `KeyError` on a polars session. They now work,
++  and they do not import pandas there.
++- A damaged telemetry or laps row in the cache could raise an error. It now
++  counts as missing, and the data is built again.
++- `tif1.utils.delta_time` returned an empty result for the telemetry frame of a
++  polars session.
++- A change to the array of a column of `laps.pick_driver(...)`, such as
++  `picked["WindDirection"].to_numpy()[0] = 0`, could also change `session.laps`.
++  The `pick_*` methods now return copies of the rows.
++
+ ### Fixed (Mycenae series)
+ 
+ - Several processes can share one cache without blocking each other. A process
+diff --git a/COMPATIBILITY.md b/COMPATIBILITY.md
+index 69bada9..eb648df 100644
+--- a/COMPATIBILITY.md
++++ b/COMPATIBILITY.md
+@@ -69,7 +69,8 @@ Most `EVENT` and `SESSION` level APIs work as expected.
+ - [x] fastf1's dtype families on polars: `Duration("ns")` time columns, `Datetime("ns")` dates, `Boolean` flags, `Int64` gears and lap numbers
+ - [x] the same rows and values as the pandas session for laps, telemetry, `car_data`, results, `drivers_df`, `get_driver`, the session state and the resampling methods (checked on six 2022-2025 sessions and a 2016 Ergast-only race)
+ - [x] `get_event_schedule(year, lib="polars")` and `get_events_remaining(lib="polars")` return a polars frame with the `EventSchedule` columns and rows, without importing pandas (a tif1 extra; the default is fastf1's pandas `EventSchedule`). Local session times are naive `Datetime` values (the offset is in `GmtOffset`) and missing values are null
+-- [/] `session.event` is a `PolarsEvent`, built without pandas: the labels, order, attribute access, `get`, iteration, printed text and `get_session*` methods of `Event`. Dates are `datetime` (fastf1: `pd.Timestamp`) and a missing date is `None` (fastf1: `NaT`). It is not a `pd.Series` or an `Event`, it is read-only, `==` gives one bool for the whole event, and the Series methods raise an error. `event.to_pandas()` returns the pandas `Event`
++- [/] `session.event` is a `PolarsEvent`, built without pandas: the labels, order, attribute access, `get`, iteration, printed text and `get_session*` methods of `Event`. Dates are `datetime` (fastf1: `pd.Timestamp`) and a missing date is `None` (fastf1: `NaT`). It is not a `pd.Series` or an `Event`, it is read-only, `==` gives one bool for the whole event, and the Series methods raise an error. `event.to_pandas()` returns the pandas `Event`. `tif1.get_event()` returns the pandas `Event` for every backend, and `session.date` stays a `pd.Timestamp`
++- [x] the `tif1.plotting` driver, team and color lookups take a polars session and give the same answers as on pandas
+ - [/] no index: `PolarsSessionResults` keeps `DriverNumber` as a column (`results.row_for("1")` looks a driver up); a lap row is `PolarsLap` (scalar access, `.telemetry`), its weather a `dict`
+ - [/] the numpy arrays of a `get_fastest_laps_tels()` frame can be read-only; `to_numpy(writable=True)` returns a writable copy
+ 
+@@ -80,6 +81,7 @@ Most `EVENT` and `SESSION` level APIs work as expected.
+ - **Ergast caching**: tif1 keeps the Stats files of past seasons permanently and the current season's files for `ergast_ttl_hours` (default 6). A round's classification (`results`, `quali_results`, `sprint_results`) that tif1 fetched 14 days or more after the race is also kept permanently: 14 days is the period for a review of a result, and the repository wrote each 2026 classification file one time and did not change it. A correction made after that period reaches the cache only after `tif1 cache-clear --ergast` (or `get_cache().invalidate("ergast")`).
+ - **Season loops**: when a script asks for round r of a season right after round r-1, `get_session()` fetches the small files of round r+1 in the background (`session_lookahead`, never telemetry). fastf1 fetches one session at a time.
+ - **Charts** (`tif1.charts`, a tif1 extra): `import tif1.charts` does not import pandas or `matplotlib.pyplot`; the first chart does. The bar charts return a figure that is laid out but not drawn: `savefig()` and `plt.show()` draw it, and code that reads the canvas must call `fig.canvas.draw()` first.
++- **Pickling**: a `Session` and the objects bound to it can be pickled and deep-copied, so `multiprocessing` accepts them. Each pickled object brings its session with the laps table (about 0.4 to 0.5 MB for a race), but no telemetry: the other process reads that from the same cache directory, or fetches it. A pickled polars `session.laps`, results or telemetry frame loses its session: send the `Session`, a `PolarsLap` or a `PolarsDriver`.
+ - **Compliance lock**: `tests/unit/test_fastf1_surface_compliance.py` checks members, parameters and column tables against fastf1 3.9.0 whenever fastf1 is importable (`uv pip install fastf1 --no-deps`).
+ 
+ ## Lazy telemetry in `load()`
+@@ -107,15 +109,22 @@ happen, when errors show, and what the cache holds.
+     driver's wave at its first lap, not one lap and then the wave.
+   - The driver that the background lookahead expects next, and a lap the
+     background fetch already holds, also go through the wave.
++  - A loop that reads one lap of each driver after `load()`, in the order of
++    the drivers in the laps table (usually that of `session.drivers`),
++    fetches ahead when it reads the fastest lap of
++    each driver, or the same lap number. From the second driver on, the same
++    lap of the next 2, then 4, then 8 drivers is fetched beside the lap the
++    loop waits for. A loop that stops early leaves up to 8 files unread.
+ 
+   Later laps of the driver come from memory. When the script reads drivers
+   in laps-table order, the next driver is fetched in the background
+   (`lazy_telemetry_lookahead`, default 1; `-1` every pending driver; `0`
+   off), in the free request slots only (`lazy_telemetry_background_requests`,
+-  default 22). Pyodide has no threads, so there each driver is one
+-  foreground wave. `fetch_all_laps_telemetry()` fetches every driver not
+-  read yet in one batch. Sessions the cache holds never take the one-lap
+-  path.
++  default 22). `0` also turns off the one-lap fetches ahead of a loop; the
++  other values do not change them. Pyodide has no threads, so there each
++  driver is one foreground wave. `fetch_all_laps_telemetry()` fetches every
++  driver not read yet in one batch. Sessions the cache holds never fetch
++  one lap alone (see "Warm cache" below).
+ - **Errors.** `load()` reports no telemetry error. A failed request is logged
+   as a warning (`Failed telemetry load for VER lap 12: ...`; after three per
+   driver, one "suppressed" warning, then debug level) when the lap is first
+@@ -134,14 +143,24 @@ happen, when errors show, and what the cache holds.
+   the script did not read before has no telemetry: its first access logs a
+   warning and returns an empty frame. Fetch everything while online with
+   `session.load(telemetry="eager")` or `session.fetch_all_laps_telemetry()`.
+-- **Warm cache.** pandas sessions read each cached driver row on first access
+-  with either setting. polars sessions do the same with either setting (the
+-  eager `load()` of a polars session whose frame tier holds every lap reads
+-  no driver row either): the
+-  first two drivers read their rows alone, the third read takes every row
+-  still pending in one batch, and an `iterlaps()` loop reads the rows of all
+-  its drivers at once. A warm polars `load()` takes ~7-14 ms instead of
+-  110-160 ms, and the first lap loop takes that time instead.
++- **Warm cache.** With either setting, `load()` reads no telemetry from the
++  cache (on polars: when the frame tier holds every lap). A driver's first
++  read of one lap (`lap.telemetry`, `pick_fastest().get_car_data()`) then
++  builds that lap from its cached payload. The driver's second lap, or a read
++  of all its laps, reads the driver's row, which holds every lap. So a loop
++  over the drivers' fastest laps reads 20 laps, not the whole race; a script
++  that then reads the drivers' other laps pays for the payloads and the rows
++  (22 ms more for a pandas race).
++  - pandas: the payload is used until the script has read one driver row, and
++    not for the first lap of a row (a loop over all laps starts there).
++  - polars: the payload is used for reads on a lap object. The first two row
++    reads take their drivers alone, the third takes every row still pending in
++    one batch. After three single laps of different drivers the next row read
++    is that batch. An `iterlaps()` loop reads the rows of all its drivers at
++    once.
++
++  A warm polars `load()` takes ~7-14 ms instead of 110-160 ms, and the first
++  lap loop takes that time instead.
+ - **Other.** `load_async()` takes the same values (`"eager"` awaits
+   `fetch_all_laps_telemetry_async()`). Sessions before 2018 have no telemetry
+   either way. At interpreter exit the background requests are cancelled; one
+diff --git a/docs/api-reference/config.mdx b/docs/api-reference/config.mdx
+index 55e2811..4f24f1b 100644
+--- a/docs/api-reference/config.mdx
++++ b/docs/api-reference/config.mdx
+@@ -1180,7 +1180,7 @@ config.set("pool_connections", 1024)
+ </ResponseField>
+ 
+ <ResponseField name="lazy_telemetry_lookahead" type="int" default="1">
+-  The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. The background requests use the free request slots of the current fetch. `-1` fetches all the drivers that are not loaded. `0` fetches each driver only when the code reads one of its laps.
++  The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. The background requests use the free request slots of the current fetch. `-1` fetches all the drivers that are not loaded. `0` fetches each driver only when the code reads one of its laps. It also turns off the one-lap fetches ahead of a loop over the drivers. The other values do not change those fetches.
+ 
+   ```python
+   config.set("lazy_telemetry_lookahead", -1)
+diff --git a/docs/api-reference/core.mdx b/docs/api-reference/core.mdx
+index b6bbc4b..6f7ba1d 100644
+--- a/docs/api-reference/core.mdx
++++ b/docs/api-reference/core.mdx
+@@ -503,8 +503,8 @@ class Session:
+   Session start date and time, in local time at the circuit.
+ </ResponseField>
+ 
+-<ResponseField name="event" type="Event">
+-  Schedule row for the event (a `pd.Series` subclass): `RoundNumber`, `Country`, `Location`, `EventName`, `EventFormat`, session names, and dates.
++<ResponseField name="event" type="Event | PolarsEvent">
++  Schedule row for the event: `RoundNumber`, `Country`, `Location`, `EventName`, `EventFormat`, session names, and dates. On a pandas session it is an `Event` (a `pd.Series` subclass). On a polars session it is a read-only `PolarsEvent` with `datetime` dates, and its `to_pandas()` returns the `Event`. Refer to [Sessions](/concepts/sessions).
+ </ResponseField>
+ 
+ <ResponseField name="session_start_time" type="pd.Timedelta | datetime.timedelta">
+diff --git a/docs/api-reference/core-utils.mdx b/docs/api-reference/core-utils.mdx
+index d4beb6b..763b80c 100644
+--- a/docs/api-reference/core-utils.mdx
++++ b/docs/api-reference/core-utils.mdx
+@@ -216,7 +216,7 @@ def polars_to_pandas(
+ ) -> pd.DataFrame
+ ```
+ 
+-Convert a polars DataFrame to pandas using zero-copy Arrow conversion. This function uses `df.to_pandas()` with PyArrow extension arrays to maintain Arrow memory layout in pandas, enabling zero-copy semantics. `pyarrow` is a runtime dependency of `tif1`, so this conversion needs no extra install.
++Convert a polars DataFrame to pandas using zero-copy Arrow conversion. This function uses `df.to_pandas()` with PyArrow extension arrays to maintain Arrow memory layout in pandas, enabling zero-copy semantics. `pyarrow` is a runtime dependency of `tif1`, so this conversion needs no extra install. Frames of up to 100,000 rows convert on one thread. Larger frames use the pyarrow thread pool.
+ 
+ **Parameters:**
+ - `df` (`pl.DataFrame`): polars DataFrame to convert. Supports all polars data types including nested types (List, Struct), categoricals, and temporal types.
+diff --git a/docs/api-reference/models.mdx b/docs/api-reference/models.mdx
+index 69bdf08..1e70ba8 100644
+--- a/docs/api-reference/models.mdx
++++ b/docs/api-reference/models.mdx
+@@ -3633,7 +3633,7 @@ The narrow session interface consumed by the model family. Its public members ar
+ 
+ ## Polars Classes
+ 
+-On a `lib="polars"` session, tif1 returns polars versions of the models, with the same fastf1 methods. They live in `tif1.models_polars`, which never imports pandas. `tif1` exports them at the top level.
++On a `lib="polars"` session, tif1 returns polars versions of the models, with the same fastf1 methods. They live in `tif1.models_polars` and `tif1.event_polars`. Only their `to_pandas()` methods import pandas. `tif1` exports them at the top level.
+ 
+ | pandas class | polars class | Type |
+ | :--- | :--- | :--- |
+@@ -3643,8 +3643,9 @@ On a `lib="polars"` session, tif1 returns polars versions of the models, with th
+ | `SessionResults` | `PolarsSessionResults` | `polars.DataFrame` subclass |
+ | `DriverResult` | `PolarsDriverResult` | One-row wrapper with scalar access |
+ | `Driver` | `PolarsDriver` | `PolarsDriverResult` subclass |
++| `Event` | `PolarsEvent` | Read-only row of `session.event`, with [differences](/concepts/sessions#event) |
+ 
+-`session.laps`, `driver.laps`, `get_fastest_laps()`, the telemetry of laps, the `car_data` values, `results`, and `get_driver()` return these classes. `track_status`, `session_status`, `drivers_df`, and `laps.get_weather_data()` return plain polars frames.
++`session.laps`, `driver.laps`, `get_fastest_laps()`, the telemetry of laps, the `car_data` values, `results`, `event`, and `get_driver()` return these classes. `track_status`, `session_status`, `drivers_df`, and `laps.get_weather_data()` return plain polars frames.
+ 
+ **Data types:** The time columns are `Duration("ns")`, and `LapStartDate` and the telemetry `Date` are `Datetime("ns")`. `Brake` is `Boolean`. `PolarsSessionResults` uses the fastf1 types: `Duration` for `Q1` to `Q3`, `Time`, and `TimeGap`, `Float64` for `Position`, `GridPosition`, `Points`, and `Laps`, and `String` for the text columns.
+ 
+diff --git a/docs/api-reference/plotting.mdx b/docs/api-reference/plotting.mdx
+index be92114..6311c1d 100644
+--- a/docs/api-reference/plotting.mdx
++++ b/docs/api-reference/plotting.mdx
+@@ -21,7 +21,7 @@ This module is the primary interface for color management, style generation, and
+ 
+ ### Key Features
+ 
+-- **Session-Aware Lookups**: All team and driver metadata queries use session data loaded from the TracingInsights API. This ensures accuracy across seasons and race weekends. The module extracts driver lineups, team affiliations, and metadata from session results. No manual data entry or external configuration files are needed.
++- **Session-Aware Lookups**: All team and driver metadata queries use session data loaded from the TracingInsights API. This ensures accuracy across seasons and race weekends. The module extracts driver lineups, team affiliations, and metadata from session results. No manual data entry or external configuration files are needed. The lookups accept pandas and polars sessions. On a polars session they do not import pandas.
+ 
+ - **Season-Aware Colors**: Compound color palette selection is based on the session year. The module switches between the 2018 hypersoft era and the 2019+ system. The 2018 era has 7 dry compounds with distinct colors. The 2019+ system has 3 dry compounds with red/yellow/white colors. This ensures historical accuracy in visualizations.
+ 
+diff --git a/docs/api-reference/utils.mdx b/docs/api-reference/utils.mdx
+index 880b504..de35097 100644
+--- a/docs/api-reference/utils.mdx
++++ b/docs/api-reference/utils.mdx
+@@ -28,6 +28,8 @@ The `tif1.utils` module is a set of helpers for analysis code, compatible with `
+ 
+ Session loading does not use these helpers: `tif1` builds its time columns with vectorized pandas or Polars code. Use the helpers on custom data, such as timing strings from a CSV file.
+ 
++`import tif1.utils` loads neither pandas nor numpy. The first call that needs them imports them.
++
+ <Note>
+   `recursive_dict_get` and `delta_time` return defaults (`{}`, `None` or an empty Series) instead of raising. `to_timedelta` and `to_datetime` raise the pandas error for input that pandas cannot parse.
+ </Note>
+@@ -223,7 +225,7 @@ Converts various datetime representations to a standardized pandas Timestamp obj
+ 
+ #### Behavior Details
+ 
+-This function is a thin wrapper around pandas' `pd.to_datetime()` function, providing:
++This function gives the results of pandas' `pd.to_datetime()` function, providing:
+ 
+ 1. **Automatic format detection**: Pandas detects ISO 8601, RFC 3339, and common datetime string formats
+ 2. **Numeric input**: Numbers are read as nanoseconds since the epoch
+@@ -233,7 +235,7 @@ This function is a thin wrapper around pandas' `pd.to_datetime()` function, prov
+ #### Performance Characteristics
+ 
+ - **O(1) complexity** for all input types
+-- **Delegates to pandas**: Uses pandas' optimized C-based datetime parsing
++- **Delegates to pandas**: A full ISO string goes to `pd.Timestamp`, which is faster in a loop. All other input goes to `pd.to_datetime()`
+ - **Timezone-aware**: Handles both naive and timezone-aware datetimes
+ - **Error handling**: An unparseable string raises `ValueError`; `None` gives `NaT`
+ 
+@@ -386,7 +388,7 @@ Estimates the time delta between two laps at each telemetry sample of the refere
+ #### Parameters
+ 
+ - **`reference_lap`** (`Lap` or telemetry DataFrame): The baseline lap
+-  - A `Lap` from `laps.pick_fastest()` or `driver.get_lap(n)`, or a telemetry frame with `Time` and `Distance`
++  - A `Lap` from `laps.pick_fastest()` or `driver.get_lap(n)`, or a telemetry frame with `Time` and `Distance`, from a pandas or a polars session
+   - Telemetry is fetched through `get_car_data()` (Polars frames are converted to pandas)
+ 
+ - **`compare_lap`** (`Lap` or telemetry DataFrame): The lap to compare against the reference
+diff --git a/docs/architecture.mdx b/docs/architecture.mdx
+index afac6b8..9388563 100644
+--- a/docs/architecture.mdx
++++ b/docs/architecture.mdx
+@@ -39,6 +39,7 @@ The package is `src/tif1/`. Every module below exists in that directory. The for
+ - `tif1.core`: owns `Session` and `get_session`, plus the lap, telemetry, weather, and race-control parsing. It re-exports the model family for backward compatibility (`tif1.core.Laps` is `tif1.models.Laps`).
+ - `tif1.session`: thin re-export of `Session` and `get_session` from `tif1.core`.
+ - `tif1.models`: canonical dataframe-backed domain models (`Laps`, `Lap`, `Telemetry`, `Driver`, `SessionResults`, `DriverResult`, `CircuitInfo`, `LazyTelemetryDict`) and the `TelemetryProvider` protocol that the models consume. It never imports `tif1.core` at runtime.
++- `tif1.models_polars` and `tif1.event_polars`: the polars versions of the models and of the event row. Only their `to_pandas()` methods import pandas.
+ - `tif1.core_utils`: shared helpers used by the loading paths: `constants` (column names, rename maps), `helpers` (payload normalization, lap-number/time coercion, DataFrame construction), `json_utils` (orjson parsing), `backend_conversion` (pandas/polars), and `resource_manager`.
+ - `tif1.types`: TypedDicts (`LapDataDict`, `TelemetryDataDict`, ...) and Literals (`SessionType`, `BackendType`, `CompoundType`).
+ 
+diff --git a/docs/concepts/backends.mdx b/docs/concepts/backends.mdx
+index 2d53af2..6277233 100644
+--- a/docs/concepts/backends.mdx
++++ b/docs/concepts/backends.mdx
+@@ -307,6 +307,7 @@ With the polars backend, code can use these polars capabilities on the returned
+ - **Native Arrow**: Zero-copy interop with other Arrow-based tools
+ - **fastf1 methods**: `session.laps` is a `PolarsLaps` and telemetry is a `PolarsTelemetry`. Both are `pl.DataFrame` subclasses with the `pick_*` and telemetry methods. A `filter`, `select`, `sort`, or `with_columns` returns a plain `pl.DataFrame`. Call the methods on it through the `df.f1` namespace, for example `laps.filter(...).f1.pick_fastest()`. Refer to the [Models API](/api-reference/models).
+ - **Schedules without pandas**: `get_event_schedule(year, lib="polars")` and `get_events_remaining(lib="polars")` return a polars frame. A polars script that reads the schedule does not import pandas (about 0.3 s less per script). The default schedule stays the pandas `EventSchedule`. Refer to [Polars schedules](/api-reference/events#polars-schedules).
++- **Event and colors without pandas**: `session.event` is a `PolarsEvent`. The driver and team lookups of `tif1.plotting` read the polars frames of the session. The two do not import pandas.
+ 
+ ---
+ 
+@@ -1058,6 +1059,8 @@ Conversion between backends has a cost, so use it strategically. On the machine
+ | Polars → Pandas (`to_pandas()`) | About 1 ms |
+ | Pandas → Polars (`pl.from_pandas()`) | About 2.5 ms |
+ 
++The `to_pandas()` method of the tif1 laps, telemetry, and results converts a frame of up to 100,000 rows on one thread. That is as fast at these sizes, and it does not start a thread pool. `to_pandas(use_threads=True)` uses the thread pool. A plain `pl.DataFrame` from `filter` or `select` keeps the polars method, which uses threads. Give it `use_threads=False` for a small frame.
++
+ <Warning>
+   Frequent conversions can negate the performance benefits of using polars. Design the workflow to minimize backend switches.
+ </Warning>
+diff --git a/docs/concepts/caching-strategy.mdx b/docs/concepts/caching-strategy.mdx
+index cca7311..ee80741 100644
+--- a/docs/concepts/caching-strategy.mdx
++++ b/docs/concepts/caching-strategy.mdx
+@@ -26,8 +26,8 @@ A load stops at the first hit:
+ 
+ - `session.laps` checks the backend lap LRU, then the laps frame tier, then the payloads.
+ - A telemetry load checks the session memo, then the telemetry frame tier, then the payloads.
+-- A single lap (`lap.get_telemetry()`) reads its driver's frame-tier row and memoizes every lap of that driver. Later laps of the same driver are memo hits.
+-- On a pandas session, `session.load()` reads no driver row. A row is read and decoded when one of its laps is first touched, and a lap's frame is built at its first access. On a polars session, the default lazy `load()` also reads no row. The eager `load()` reads no row either when the frame cache holds every lap. The first two drivers read their rows alone. The third read takes all the other rows in one batch. An `iterlaps()` loop reads the rows of all its drivers at once. `fetch_all_laps_telemetry()` builds all of them and returns real frames.
++- A single lap (`lap.get_telemetry()`) without `session.load()` reads its driver's frame-tier row and memoizes every lap of that driver. Later laps of the same driver are memo hits. After `session.load()`, the first single lap of a driver usually comes from its cached payload. The second lap reads the row. Refer to [Lazy telemetry](/concepts/sessions#lazy-telemetry).
++- On a pandas session, `session.load()` reads no driver row. A row is read and decoded when the code needs more than one lap of the driver. The frame of a lap is built at its first access. On a polars session, the default lazy `load()` also reads no row. The eager `load()` reads no row either when the frame cache holds every lap. The first two row reads each take one driver. The third takes all the other rows in one batch. An `iterlaps()` loop reads the rows of all its drivers at once. `fetch_all_laps_telemetry()` builds all of them and returns real frames.
+ - The process-wide laps LRU stores a session-free copy of the laps frame. Each session gets its own bound copy, so a deleted session and its telemetry can be garbage-collected.
+ - A load served from the memo and the frame tiers never starts an event loop. The async fetch pipeline runs only for laps the tiers do not hold.
+ - A payload read checks the session memo, the LRU tiers, and the SQLite payload tables, in that order. On a miss, the fetch path checks the negative-verdict tier and then the CDN.
+@@ -187,9 +187,9 @@ Pandas telemetry frames are stored per driver in `telemetry_frames_drv`. The row
+ 
+ Rows written by earlier releases sit in `telemetry_frames` as per-lap pickles or per-lap typed-columnar blobs. The reader still serves them. When a load serves 32 or more laps of a session from these rows, a background thread rewrites them as driver rows. The per-lap rows are then deleted. The reader tells the formats apart by a magic prefix. Laps frame rows hold a pickle (protocol 5).
+ 
+-The blob is compressed with lz4 frame at level 0. When `lz4` is not installed, the writer falls back to zstd-1. Python 3.15 has no `lz4` wheels yet, so the frame tier uses zstd there. The reader detects the codec from the magic prefix, so lz4 and zstd rows coexist in one table. The reader decompresses lz4 rows through pyarrow's codec, which releases the GIL. A batch read decompresses in a thread pool. Each chunk is decoded while the others are still in flight. Without pyarrow's lz4 support, the reader uses the serial `lz4` codec.
++The blob is compressed with lz4 frame at level 0. When `lz4` is not installed, the writer falls back to zstd-1. Python 3.15 has no `lz4` wheels yet, so the frame tier uses zstd there. The reader detects the codec from the magic prefix, so lz4 and zstd rows coexist in one table. The reader decompresses lz4 rows through pyarrow's codec, which releases the GIL. The buffers come from the system allocator, because buffers that ask for huge pages are slow on fragmented memory. A batch read decompresses in a thread pool. Each chunk is decoded while the others are still in flight. Without pyarrow's lz4 support, the reader uses the serial `lz4` codec.
+ 
+-Polars telemetry frames are stored per driver in `telemetry_frames_pl_ipc` as one Arrow IPC file with lz4 inside the stream. String columns are written as Arrow `string_view`, which polars reads without a conversion. Rows written by earlier releases store `large_string` and read back to the same frames. A lap is a slice of the driver frame; the row's `laps` column lists the lap numbers and row counts in storage order. A partial write merges with the laps already stored for the driver. A batch read reads the IPC files in a thread pool and converts them to polars in one step. The laps are slices at a global offset.
++Polars telemetry frames are stored per driver in `telemetry_frames_pl_ipc` as one Arrow IPC file with lz4 inside the stream. String columns are written as Arrow `string_view`, which polars reads without a conversion. Rows written by earlier releases store `large_string` and read back to the same frames. A lap is a slice of the driver frame; the row's `laps` column lists the lap numbers and row counts in storage order. A partial write merges with the laps already stored for the driver. A batch read reads the IPC files in a thread pool, with polars or with pyarrow. The polars reader decodes each file on its own, and the laps are slices of the frame of their driver. The code uses pyarrow only when the process already imported it. It then converts all the files to polars in one step, and the laps are slices at a global offset.
+ 
+ On the 1452-frame 2026 Monaco race set, a fresh process reads the pandas driver rows in 57 ms against 179 ms for per-lap rows. The polars driver rows read in 53 ms against 87 ms. The frame tier is write-once and read-many, so read speed wins over ratio.
+ 
+diff --git a/docs/concepts/sessions.mdx b/docs/concepts/sessions.mdx
+index a5d8de8..c9aa465 100644
+--- a/docs/concepts/sessions.mdx
++++ b/docs/concepts/sessions.mdx
+@@ -618,9 +618,12 @@ A `PolarsEvent` has the same labels, order, and `get_session*` methods, and read
+ 
+ - Dates are `datetime` objects, and a missing date is `None`.
+ - It is read-only, and it is not a pandas Series. Methods such as `.loc` and `.copy()` raise an error.
+-- `event == other` gives one bool for the whole event.
++- `event == other` gives one bool for the whole event, and `if event:` is true.
++- `event.values` is a method, and a list of labels gives a `dict`.
+ - `event.to_pandas()` returns the pandas `Event`.
+ 
++`tif1.get_event()` returns the pandas `Event` for every backend. `session.date` is a `pd.Timestamp` on both backends, so it imports pandas.
++
+ ## Session Methods
+ 
+ Session methods provide powerful functionality for data analysis, filtering, and retrieval.
+@@ -698,7 +701,15 @@ The next read of that driver fetches the other laps of the driver in one wave. T
+ - A read of the driver that the background fetch expects next (see below).
+ - A read of a lap that the background fetch already holds.
+ 
+-A session that the cache holds never fetches one lap alone.
++A loop that reads one lap of each driver can fetch the next laps ahead. The loop must follow the order of the drivers in the laps table. This is usually the order of `session.drivers`. It must read the fastest lap of each driver, or the same lap number of each driver. From the second driver, the laps of the next 2 drivers are fetched at the same time, then 4, then 8. A loop that stops early leaves up to 8 files that the code does not read.
++
++```python
++session.load()
++for driver in session.drivers:
++    car_data = session.laps.pick_drivers(driver).pick_fastest().get_car_data()
++```
++
++A session that the cache holds never fetches one lap alone from the network. Refer to the warm cache below.
+ 
+ Later laps of that driver come from memory. `fetch_all_laps_telemetry()` fetches all the drivers that are not loaded in one batch. The frames are the same as the frames of `telemetry="eager"`. The cache contents are also the same for the drivers that were fetched. A lap that was fetched alone is the exception: it goes to the payload cache only (see [Cache and work without a network](#cache-and-work-without-a-network)).
+ 
+@@ -709,7 +720,7 @@ fastest = session.laps.pick_drivers("VER").pick_fastest().get_telemetry()  # one
+ tel = session.laps.pick_drivers("VER").telemetry  # the other VER laps in one wave
+ ```
+ 
+-When the code reads the drivers in the order of the laps table, the session fetches the next driver in the background. The config key `lazy_telemetry_lookahead` sets the number of drivers (default 1, `-1` for all, `0` for none). The background requests use only the free request slots of the current wave (`lazy_telemetry_background_requests`, default 22). The background fetch runs on a daemon thread. Pyodide has no threads, so there each driver is fetched in its own wave only.
++When the code reads the drivers in the order of the laps table, the session fetches the next driver in the background. The config key `lazy_telemetry_lookahead` sets the number of drivers (default 1, `-1` for all, `0` for none). The background requests use only the free request slots of the current wave (`lazy_telemetry_background_requests`, default 22). The value `0` also turns off the one-lap fetches ahead of a loop over the drivers. The other values do not change them. The background fetch runs on a daemon thread. Pyodide has no threads, so there each driver is fetched in its own wave only.
+ 
+ Cold cache, 2025 Bahrain Grand Prix race, whole process:
+ 
+@@ -728,7 +739,16 @@ The one-lap fetch, cold cache, same race, whole process:
+ | `load()`, then the fastest-lap telemetry of four drivers (pandas) | 4.2 s | 1.1 s |
+ | `load()`, then the fastest-lap telemetry of four drivers (polars) | 4.4 s | 1.5 s |
+ 
+-On a warm cache, the work moves from `load()` to the first lap access. A pandas session reads each driver row on first access with either value. A polars session also does this with either value, when its frame cache holds every lap. The first two drivers read their rows alone. The third read takes the rows of all the drivers that are not read yet, in one batch. An `iterlaps()` loop reads the rows of all its drivers at once. A warm polars `load()` of a race takes 7 to 14 ms instead of 110 to 160 ms. The first lap loop then takes that time.
++On a warm cache, the work moves from `load()` to the first lap access, with either value. For a polars session, this is true when its frame cache holds every lap. The cache has one payload per lap, and one row per driver with the frames of all its laps:
++
++- The first read of one lap of a driver builds that lap from its payload. A loop over the fastest laps of all drivers then does not read the other laps.
++- The second lap of a driver, or a read of all its laps, reads the row of the driver.
++- On pandas, one lap comes from the row when the code has already read the row of any driver. The first lap in a row also comes from the row, because a loop over all the laps starts there.
++- On polars, one lap comes from its payload when the code reads it from a lap object, for example `lap.telemetry`.
++- On polars, the first two row reads each take one driver. The third takes the rows of all the drivers that are not read yet, in one batch. After three single laps of different drivers, the next row read is that batch.
++- On polars, an `iterlaps()` loop reads the rows of all its drivers at once.
++
++Some code reads one lap of every driver and then the other laps. It pays for the payloads and for the rows. For a race on pandas, that is about 22 ms more. A warm polars `load()` of a race takes 7 to 14 ms instead of 110 to 160 ms. The first loop over all the laps then takes that time.
+ 
+ ##### Errors
+ 
+@@ -1828,6 +1848,35 @@ plt.suptitle("Throttle and Brake Application - Fastest Lap")
+ plt.show()
+ ```
+ 
++## Pickling and Other Processes
++
++`pickle`, `copy.deepcopy`, and `multiprocessing` accept a `Session`, its laps, and its drivers:
++
++```python
++from concurrent.futures import ProcessPoolExecutor
++
++import tif1
++
++
++def mean_speed(lap):
++    return lap["Driver"], float(lap.telemetry["Speed"].mean())
++
++
++if __name__ == "__main__":
++    session = tif1.get_session(2025, "Bahrain Grand Prix", "Race")
++    session.load()
++    fastest = [session.laps.pick_drivers(d).pick_fastest() for d in ("VER", "NOR")]
++    with ProcessPoolExecutor(max_workers=2) as pool:
++        for driver, speed in pool.map(mean_speed, fastest):
++            print(driver, round(speed, 1))
++```
++
++- Each pickled object brings its session with the laps table. For a race, that is 0.4 to 0.5 MB, also for one lap. For many laps, send the `Session` one time with a list of lap numbers.
++- The pickle holds no telemetry. The other process reads the telemetry from the same cache directory, or fetches it. With `enable_cache=False`, it always fetches the telemetry.
++- When the cache does not hold the telemetry, the other process fetches it lap by lap. Call `load()` there to fetch the laps of a driver in one wave.
++- On polars, a pickled `session.laps`, `results`, or telemetry frame loses its session. The telemetry of its laps is then empty. Send the `Session`, a `PolarsLap`, or a `PolarsDriver` instead.
++- Color and name overrides from `tif1.plotting` stay in the process that made them.
++
+ ## Troubleshooting
+ 
+ ### Issue: Slow Data Loading
+diff --git a/docs/migration-from-fastf1.mdx b/docs/migration-from-fastf1.mdx
+index 9e08a36..84f6337 100644
+--- a/docs/migration-from-fastf1.mdx
++++ b/docs/migration-from-fastf1.mdx
+@@ -89,7 +89,8 @@ The details:
+ - **Errors.** `load()` reports no telemetry error. A failed request writes a warning to the log when the code reads the lap. The lap then has an empty telemetry frame, and no exception is raised. The eager load has the same per-lap behavior, but its warnings occur in `load()`. A failed background request is sent again at the first access of the lap. A failed one-lap request is also sent again, with the usual retries.
+ - **Cache.** The cache gets the telemetry of a driver when the code reads that driver. A lap that is fetched alone goes to the payload cache only. A later process builds its frame from that payload. `fetch_all_laps_telemetry()` fetches the remaining drivers.
+ - **Work without a network.** In `offline_mode`, or without a network, a driver that was not read gives an empty frame and a warning. Fetch all the telemetry while the network is available. Use `session.load(telemetry="eager")`, or call `session.fetch_all_laps_telemetry()` after `load()`.
+-- **Warm cache.** On a cached session, the time of the first lap access includes the read of the driver rows. A polars `load()` is then faster, and the first lap loop is slower by the same amount. A cached session never fetches one lap alone.
++- **Loop over the drivers.** After `load()`, a cold loop can read the fastest lap, or the same lap number, of each driver. When it follows the driver order of the laps table, the laps of the next drivers are fetched at the same time. The config key `lazy_telemetry_lookahead` set to `0` turns this off.
++- **Warm cache.** On a cached session, `load()` reads no telemetry. The first read of one lap of a driver builds that lap from its cached payload. The second lap of the driver, or a read of all its laps, reads the cache row of the driver. The time of the first lap access includes these reads. A polars `load()` is then faster, and the first lap loop is slower by the same amount. A cached session never fetches one lap alone from the network.
+ 
+ To get the fastf1 behavior, use one of these:
+ 
+diff --git a/docs/reference/environment-variables.mdx b/docs/reference/environment-variables.mdx
+index 51d2b34..7ad79fc 100644
+--- a/docs/reference/environment-variables.mdx
++++ b/docs/reference/environment-variables.mdx
+@@ -267,7 +267,7 @@ export TIF1_LOAD_TELEMETRY_LAZY=false
+ 
+ ### TIF1_LAZY_TELEMETRY_LOOKAHEAD
+ 
+-The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. `-1` fetches all the drivers that are not loaded. `0` turns the background fetch off.
++The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. `-1` fetches all the drivers that are not loaded. `0` turns the background fetch off, and also the one-lap fetches ahead of a loop over the drivers.
+ 
+ ```bash
+ export TIF1_LAZY_TELEMETRY_LOOKAHEAD=1
+diff --git a/native/README.md b/native/README.md
+index 0aad5e5..5fc8dab 100644
+--- a/native/README.md
++++ b/native/README.md
+@@ -13,8 +13,9 @@ builds the string column from the codes. Frames are identical either way
+ 
+ From 0.2.1, `tif1_native.lz4_frame_decompress_into(src, dst) -> int` decodes
+ an lz4 frame into a caller-owned writable buffer with the GIL released.
+-On Linux, tif1 uses it to decompress the frame tier's driver rows into
+-huge-page `mmap` buffers (`tests/unit/test_elis_e4_huge_page_rows.py`).
++`tif1` itself does not call it: it did so for huge-page buffers, which
++stalled on fragmented memory and were removed before a release. Only the
++tests use it.
+ The blocks are decoded by liblz4 (`LZ4_decompress_safe_usingDict`, the
+ decoder pyarrow's lz4 codec runs), vendored by the `lz4-sys` crate and
+ compiled into the extension; the frame header is parsed in Rust
+diff --git a/src/tif1/cache.py b/src/tif1/cache.py
+index e7224e9..30cfeb3 100644
+--- a/src/tif1/cache.py
++++ b/src/tif1/cache.py
+@@ -280,7 +280,8 @@ _LEGACY_UPGRADE_DELAY_S = 0.25
+ #: Nemea NM1: it asks for huge pages (``MADV_HUGEPAGE``), as tif1's own buffers
+ #: did from Elis E4 until NM1. Once memory is fragmented the kernel compacts it
+ #: inside every 2 MB page fault and falls back to small pages anyway: the 20
+-#: pandas rows of a race took 633 ms (this pool 385), against 83 ms here.
++#: pandas rows of a race took 633 ms in tif1's huge-page buffers and 385 ms
++#: from the default pool, against 83 ms from the system pool (laptop).
+ _PA_LZ4_POOL: list[Any] = [None]
+ 
+ 
+@@ -1819,7 +1820,8 @@ class SessionMemo:
+         session is read ahead in the pool, in the order the laps list the
+         drivers (:meth:`Cache.prefetch_telemetry_frame_rows`), so the next
+         drivers find their row read while the script works on the first
+-        ones. A script touching one driver reads one row, as before; queued
++        ones. A script touching one driver reads one row at most (its first
++        lone lap can come from the payload: :meth:`_lone_lap_frame`); queued
+         reads ahead are cancelled at exit. When the second driver is the one
+         after the first in the laps' order (a loop over the laps or the
+         drivers, see :meth:`_walks_lazy_order`), or without the parallel path
+@@ -3737,7 +3739,9 @@ class Cache:
+         # release the GIL: 15.5 -> 9.6 ms for 22 driver blobs with pyarrow)
+         # and converted to polars ONCE from the concatenated table (10 ms)
+         # instead of once per driver (25 ms); a driver's laps are then slices
+-        # at a global offset. A blob that fails to read or whose schema
++        # at a global offset. This is pyarrow's path only: polars' reader gives
++        # each driver's own frame, and its laps are cut from that (Nemea NF4,
++        # _cut_polars_laps). A blob that fails to read or whose schema
+         # differs from the others is converted on its own (its laps are still
+         # served).
+         # Pergamon Q6: each row is handed to the pool as soon as the cursor
+diff --git a/src/tif1/config.py b/src/tif1/config.py
+index 82fdca9..cbc8a4b 100644
+--- a/src/tif1/config.py
++++ b/src/tif1/config.py
+@@ -211,7 +211,9 @@ class Config:
+             "load_telemetry_lazy": True,
+             # Cold lazy loads: after a driver's wave, the next N pending drivers
+             # (laps-row order) are fetched in the background slots of the same
+-            # stream; -1 fetches every pending driver, 0 turns the stream off.
++            # stream; -1 fetches every pending driver, 0 turns the stream off
++            # and also the one-lap fetches ahead of a loop over the drivers
++            # (Session._queue_lone_lookahead; other values do not change them).
+             "lazy_telemetry_lookahead": 1,
+             # Background requests of that stream in flight at most (they only
+             # start while no foreground lap is queued).
+diff --git a/src/tif1/core.py b/src/tif1/core.py
+index 707fbd3..694b4ef 100644
+--- a/src/tif1/core.py
++++ b/src/tif1/core.py
+@@ -1804,8 +1804,9 @@ class Session:
+         Naxos N2: a polars session whose IPC frame tier holds every pending
+         lap (the rows' ``[lap, rows]`` spans say so without the blobs) leaves
+         them lazy as ``load(telemetry="lazy")`` does
+-        (:meth:`_ensure_lazy_telemetry`: the first driver touched reads its
+-        row alone, the second reads every remaining row in one batch).
++        (:meth:`_ensure_lazy_telemetry`: the first two row reads take their
++        drivers alone, the third every remaining row in one batch; a
++        driver's first lone lap comes from its cached payload, Nemea NM5).
+         """
+         ultra_cold = self._resolve_telemetry_ultra_cold_mode(None)
+         if not ultra_cold and self.enable_cache and self.lib == "polars":
+@@ -1967,7 +1968,8 @@ class Session:
+         (``lap.telemetry``, ``pick_fastest().get_telemetry()``,
+         ``get_fastest_lap_tel()``) fetches that lap alone
+         (:meth:`_lazy_lone_lap`); the driver's next touch brings the rest of
+-        its laps in one wave.
++        its laps in one wave. A loop over the drivers also fetches the same
++        lap of the next drivers (:meth:`_queue_lone_lookahead`, Nemea NM10).
+ 
+         On a session the cache holds (polars: the frame tier is not read by
+         ``load()``), the first :data:`_LAZY_CACHED_LONE_WAVES` waves read
+@@ -1976,7 +1978,9 @@ class Session:
+         IPC row read alone costs ~10-25 ms, the pooled batch of a race's 20
+         rows ~115 ms, so a loop over the drivers would otherwise pay several
+         times the eager load (a loop over the laps reads its drivers at once:
+-        :meth:`_ensure_lazy_telemetry_walk`).
++        :meth:`_ensure_lazy_telemetry_walk`). A ``PolarsLap``'s
++        first lone read does not get here: ``models_polars._holds_lone_lap``
++        has it built from its cached payload (Nemea NM5).
+         """
+         lazy = getattr(self, "_lazy_telemetry_refs", None)
+         if not lazy:
+diff --git a/src/tif1/core_utils/json_utils.py b/src/tif1/core_utils/json_utils.py
+index 87b10df..b77968d 100644
+--- a/src/tif1/core_utils/json_utils.py
++++ b/src/tif1/core_utils/json_utils.py
+@@ -95,7 +95,8 @@ if os.environ.get("TIF1_DISABLE_NATIVE", "").strip().lower() not in {"1", "true"
+ 
+ NATIVE_TELEMETRY_DECODER_AVAILABLE = _native_decode_telemetry is not None
+ #: ``tif1_native.lz4_frame_decompress_into(src, dst) -> int`` (tif1-native >= 0.2.1:
+-#: an lz4 frame decoded into a caller-owned buffer, GIL released), or None.
++#: an lz4 frame decoded into a caller-owned buffer, GIL released), or None. Only
++#: the tests of the extension use it since Nemea NM1.
+ NATIVE_LZ4_DECOMPRESS_INTO: Any = getattr(_native_module, "lz4_frame_decompress_into", None)
+ #: ``tif1_native.tel_integ`` / ``tel_accx`` / ``tel_lateral`` / ``tel_spline`` /
+ #: ``tel_interp`` / ``tel_apply`` (Naxos N7: the ``tel.v2`` columnar file
+diff --git a/src/tif1/first_wave.py b/src/tif1/first_wave.py
+index 95f35a3..8f024de 100644
+--- a/src/tif1/first_wave.py
++++ b/src/tif1/first_wave.py
+@@ -189,13 +189,14 @@ def take_status(url: str) -> tuple[int | None, bytes | None]:
+ def prefetch(urls: list[str], *, timeout: float) -> list[str]:
+     """Fetch ``urls`` into slots over the wave's connections, one daemon thread each.
+ 
+-    The session lookahead of a season loop (Corinth C1,
+-    :mod:`tif1.session_lookahead`): the bodies are handed over through
+-    :func:`pending`/:func:`take` exactly like the first wave's, so a later
+-    load of those files takes them instead of requesting them. Only runs once
+-    a wave was started in this process (its client is reused; a request
+-    waits, bounded, while that client is still being built). URLs that
+-    already have a slot are skipped. Never raises.
++    Used by the session lookahead of a season loop (Corinth C1,
++    :mod:`tif1.session_lookahead`) and by the lone-lap lookahead of a loop
++    over the drivers (Nemea NM10, ``Session._queue_lone_lookahead``): the
++    bodies are handed over through :func:`pending`/:func:`take` exactly like
++    the first wave's, so a later load of those files takes them instead of
++    requesting them. Only runs once a wave was started in this process (its
++    client is reused; a request waits, bounded, while that client is still
++    being built). URLs that already have a slot are skipped. Never raises.
+ 
+     Returns:
+         The URLs that got a slot (``[]`` when no wave ran).
+diff --git a/src/tif1/models.py b/src/tif1/models.py
+index 2b70830..a541350 100644
+--- a/src/tif1/models.py
++++ b/src/tif1/models.py
+@@ -796,8 +796,8 @@ class Laps(pd.DataFrame):
+         """The rows of ``Driver == code`` as one slice, when they are one run (else None).
+ 
+         Elis E7: the session table lists each driver's laps back to back, so
+-        :meth:`pick_driver` slices them (blocks shared under copy-on-write)
+-        where the boolean take copied every column (~0.5 ms a race driver,
++        :meth:`pick_driver` copies them as one slice (:meth:`_run_rows`)
++        where the boolean take gathered every column (~0.5 ms a race driver,
+         ~1.5 ms on the first take of a process); the slice keeps the
+         boolean selection's ``RangeIndex`` labels. Only a category
+         ``Driver`` column (the session table) is read through its codes;

@@ -1,4 +1,4 @@
-"""Interleaved control/candidate A/B over the flows of mycenae_survey.py.
+"""Interleaved control/candidate A/B over the flows of mycenae_survey.py (or of --survey).
 
 Every run is a fresh offline process on the cache in TIF1_CACHE_DIR; the arm
 order alternates per pair. Prints, per step, the first-call medians and the
@@ -17,11 +17,11 @@ from pathlib import Path
 SURVEY = Path(__file__).with_name("mycenae_survey.py")
 
 
-def _run(flow: str, lib: str, src: str) -> dict:
+def _run(flow: str, lib: str, src: str, survey: Path) -> dict:
     env = dict(os.environ, PYTHONPATH=str(Path(src).resolve()), TIF1_OFFLINE_MODE="true")
     start = time.perf_counter()
     proc = subprocess.run(
-        [sys.executable, str(SURVEY), "--child", flow, lib],
+        [sys.executable, str(survey), "--child", flow, lib],
         capture_output=True,
         text=True,
         env=env,
@@ -50,6 +50,7 @@ def main() -> None:
     parser.add_argument("--pairs", type=int, default=8)
     parser.add_argument("--flows", required=True)
     parser.add_argument("--out")
+    parser.add_argument("--survey", type=Path, default=SURVEY, help="script with the flows")
     args = parser.parse_args()
     arms = {"control": args.control_src, "candidate": args.candidate_src}
     summary: dict = {}
@@ -57,7 +58,7 @@ def main() -> None:
         runs: dict[str, list[dict]] = {"control": [], "candidate": []}
         for i in range(args.pairs):
             for arm in ("control", "candidate") if i % 2 == 0 else ("candidate", "control"):
-                runs[arm].append(_run(flow, args.lib, arms[arm]))
+                runs[arm].append(_run(flow, args.lib, arms[arm], args.survey))
         steps = [k for k in runs["control"][0] if k in runs["candidate"][0]]
         table = {}
         for step in steps:

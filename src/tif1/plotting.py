@@ -750,7 +750,7 @@ def _column_values(frame: Any, name: str, fallback: str | None, blank: list[Any]
     columns = frame.columns
     for column in (name, fallback):
         if column is not None and column in columns:
-            return frame[column].tolist()
+            return frame[column].to_list()
     return blank
 
 
@@ -760,7 +760,8 @@ def _iter_session_rows(session: Any) -> list[dict[str, str]]:
 
     results = getattr(session, "results", None)
     try:
-        if results is not None and hasattr(results, "iterrows") and not results.empty:
+        # ``len()`` and column reads only: a polars session's frames work too.
+        if results is not None and hasattr(results, "columns") and len(results):
             # Whole columns rather than iterrows() (one Series per row, ~5 ms
             # for a grid): the same values, so the same str() of each.
             blank = [""] * len(results)
@@ -796,9 +797,13 @@ def _iter_session_rows(session: Any) -> list[dict[str, str]]:
 
     drivers_df = getattr(session, "drivers_df", None)
     try:
-        if drivers_df is None or drivers_df.empty:
+        if drivers_df is None or not len(drivers_df):
             return rows
-        for _, row in drivers_df.iterrows():
+        if hasattr(drivers_df, "iterrows"):
+            records = [row for _, row in drivers_df.iterrows()]
+        else:
+            records = drivers_df.to_dicts()
+        for row in records:
             abbreviation = str(row.get("Driver", "")).strip()
             team_name = str(row.get("Team", "")).strip()
             if not abbreviation or not team_name:

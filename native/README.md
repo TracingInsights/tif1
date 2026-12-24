@@ -13,8 +13,9 @@ builds the string column from the codes. Frames are identical either way
 
 From 0.2.1, `tif1_native.lz4_frame_decompress_into(src, dst) -> int` decodes
 an lz4 frame into a caller-owned writable buffer with the GIL released.
-On Linux, tif1 uses it to decompress the frame tier's driver rows into
-huge-page `mmap` buffers (`tests/unit/test_elis_e4_huge_page_rows.py`).
+`tif1` itself does not call it: it did so for huge-page buffers, which
+stalled on fragmented memory and were removed before a release. Only the
+tests use it.
 The blocks are decoded by liblz4 (`LZ4_decompress_safe_usingDict`, the
 decoder pyarrow's lz4 codec runs), vendored by the `lz4-sys` crate and
 compiled into the extension; the frame header is parsed in Rust

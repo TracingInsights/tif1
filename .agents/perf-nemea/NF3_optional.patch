@@ -1,0 +1,107 @@
+diff --git a/src/tif1/core_utils/frame_codec.py b/src/tif1/core_utils/frame_codec.py
+index 2b4d407..b3a5e80 100644
+--- a/src/tif1/core_utils/frame_codec.py
++++ b/src/tif1/core_utils/frame_codec.py
+@@ -105,16 +105,26 @@ def _decode_object(cats: list[str], codes: np.ndarray) -> np.ndarray:
+ 
+ 
+ def _decode_str(cats: list[str], codes: np.ndarray) -> Any:
+-    """Rebuild a ``str`` extension array from codes without re-inferring from objects."""
++    """Rebuild a ``str`` extension array from codes without re-inferring from objects.
++
++    Nemea NF3: every buffer comes from pyarrow's system allocator. The default
++    pool (mimalloc) stalls inside the page fault when memory is fragmented:
++    single ``take`` calls took 5-13 ms (the 20 rows of a race: ~41 ms, ~14 ms
++    from the system allocator). ``Array.take`` has no pool argument, the
++    compute function has.
++    """
+     global _STR_PANDAS_DTYPE
+     pa = _pa()
+-    if (codes < 0).any():
+-        indices = pa.array(codes, type=pa.int32(), mask=codes < 0)
+-    else:
+-        indices = pa.array(codes, type=pa.int32())
++    import pyarrow.compute as pc  # pandas' Arrow arrays have loaded it already
++
++    pool = pa.system_memory_pool()
++    missing = codes < 0
++    mask = missing if missing.any() else None
++    indices = pa.array(codes, type=pa.int32(), mask=mask, memory_pool=pool)
+     # ``take`` on the dictionary is the dictionary decode without the
+     # DictionaryArray detour (Pergamon P1: ~23 -> ~15 us per column).
+-    strings = pa.array(cats, type=pa.large_string()).take(indices)
++    dictionary = pa.array(cats, type=pa.large_string(), memory_pool=pool)
++    strings = pc.take(dictionary, indices, memory_pool=pool)
+     if _STR_PANDAS_DTYPE is None:
+         _STR_PANDAS_DTYPE = pd.StringDtype("pyarrow", na_value=np.nan)
+     string_array: Any = pd.arrays.ArrowStringArray
+diff --git a/tests/unit/test_nemea_nf3.py b/tests/unit/test_nemea_nf3.py
+new file mode 100644
+index 0000000..6b05360
+--- /dev/null
++++ b/tests/unit/test_nemea_nf3.py
+@@ -0,0 +1,64 @@
++"""Nemea NF3: the ``str`` column of a driver row is built on pyarrow's system allocator."""
++
++from __future__ import annotations
++
++import numpy as np
++import pandas as pd
++import pyarrow as pa
++import pytest
++
++from tif1.core_utils import frame_codec
++
++CASES = {
++    "no_nulls": (["1", "44", "ALB"], [0, 1, 1, 2, 0]),
++    "some_nulls": (["1", "44"], [-1, 0, -1, 1, 1, -1]),
++    "all_nulls": (["1"], [-1, -1, -1]),
++    "no_categories": ([], [-1, -1]),
++    "empty": (["1"], []),
++    "empty_no_categories": ([], []),
++    "non_ascii": (["é", "", "日本"], [2, 1, 0, -1, 0]),
++}
++
++
++def _public(cats: list[str], codes: np.ndarray) -> pd.Series:
++    """The column through pandas' public constructor."""
++    values = [None if code < 0 else cats[code] for code in codes.tolist()]
++    return pd.Series(values, dtype="str")
++
++
++@pytest.mark.parametrize("case", CASES)
++def test_string_column_matches_public_constructor(case: str) -> None:
++    cats, raw = CASES[case]
++    codes = np.array(raw, dtype="int32")
++    got = frame_codec._decode_str(cats, codes)
++    expected = _public(cats, codes)
++    assert type(got) is type(expected.array)
++    assert got.dtype == expected.dtype
++    assert got._pa_array.type == pa.large_string()
++    # The buffers as ``Array.take`` on the default pool lays them out.
++    mask = codes < 0
++    indices = pa.array(codes, type=pa.int32(), mask=mask if mask.any() else None)
++    before = pd.arrays.ArrowStringArray(
++        pa.array(cats, type=pa.large_string()).take(indices), dtype=got.dtype
++    )
++    assert got._pa_array.num_chunks == before._pa_array.num_chunks
++    assert got._pa_array.null_count == before._pa_array.null_count
++    assert got._pa_array.equals(before._pa_array)
++    pd.testing.assert_series_equal(pd.Series(got), expected)
++
++
++def test_string_column_does_not_use_the_default_pool() -> None:
++    codes = np.arange(50_000, dtype="int32") % 21 - 1
++    cats = [str(i) for i in range(20)]
++    frame_codec._decode_str(cats, codes)  # the first call resolves the dtype
++    pool = pa.default_memory_pool()
++    before = pool.bytes_allocated()
++    column = frame_codec._decode_str(cats, codes)
++    assert pool.bytes_allocated() == before
++    assert len(column) == len(codes)
++
++
++def test_string_column_is_writable() -> None:
++    column = frame_codec._decode_str(["1", "44"], np.array([0, 1, -1], dtype="int32"))
++    column[0] = "81"
++    assert column.tolist()[:2] == ["81", "44"]

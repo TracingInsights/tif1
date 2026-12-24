@@ -204,6 +204,9 @@ _M8_DATETIME_NS = np.dtype("M8[ns]")
 #: Upper bound of the open-ended last qualifying segment (no lap starts after it).
 _NO_UPPER_BOUND = np.iinfo("int64").max
 
+# Driver rows a session holds for repeated ``pick_drivers(d).telemetry`` (Nemea NM3).
+_MERGED_ROWS_HELD = 6
+
 
 def _timedelta_ns(values: pd.Series) -> np.ndarray:
     """A time-like series as int64 nanoseconds, whatever its resolution (NaT: int64 min).
@@ -485,7 +488,10 @@ _ROW_DTYPE_CACHE_MAX = 256
 
 
 def _row_interleaved_dtype(dtypes: tuple[Any, ...]) -> Any:
-    key = tuple(map(id, dtypes))
+    # Nemea NM9: a BooleanArray makes a new ``BooleanDtype`` per array, so an
+    # id never matched on a fresh selection (~130 us per ``pick_fastest``).
+    # The dtype has no parameters: its class stands for it (ids are >= 0).
+    key = tuple([-1 if type(dtype) is pd.BooleanDtype else id(dtype) for dtype in dtypes])
     entry = _ROW_DTYPE_CACHE.get(key)
     if entry is None:
         if len(_ROW_DTYPE_CACHE) >= _ROW_DTYPE_CACHE_MAX:
@@ -783,42 +789,74 @@ class Laps(pd.DataFrame):
         """
         code = self._normalize_driver_identifier(identifier)
         if code.isdigit():
-            return self[self._driver_number_mask([code])]
+            return self._rows(self._driver_number_mask([code]))
         run = self._driver_run(code)
         if run is not None:
-            return self.iloc[run]
+            return self._run_rows(run)
         return self[self["Driver"] == code]
 
     def _driver_run(self, code: str) -> slice | None:
         """The rows of ``Driver == code`` as one slice, when they are one run (else None).
 
         Elis E7: the session table lists each driver's laps back to back, so
-        :meth:`pick_driver` slices them (blocks shared under copy-on-write)
-        where the boolean take copied every column (~0.5 ms a race driver,
+        :meth:`pick_driver` copies them as one slice (:meth:`_run_rows`)
+        where the boolean take gathered every column (~0.5 ms a race driver,
         ~1.5 ms on the first take of a process); the slice keeps the
         boolean selection's ``RangeIndex`` labels. Only a category
         ``Driver`` column (the session table) is read through its codes;
         anything else, no match, or rows spread over the frame take the
         boolean path.
         """
-        column = self.get("Driver")
-        if not isinstance(column, pd.Series) or not isinstance(column.dtype, pd.CategoricalDtype):
-            return None
         if not isinstance(self.index, pd.RangeIndex) or self.index.step != 1:
             return None
-        categorical = cast(Any, column.array)
-        try:
-            category = categorical.categories.get_loc(code)
-        except (KeyError, TypeError):
+        mask = self._category_mask("Driver", [code])
+        return None if mask is None else _row_run(mask)
+
+    def _category_mask(self, name: str, values: list[str]) -> np.ndarray | None:
+        """``self[name].isin(values)`` for strings, read from the codes of a category column.
+
+        Nemea NM9: a few us where ``isin`` takes ~100-240 on a race table.
+        Computed from the column as it is now, so there is nothing to
+        invalidate when the frame changes. ``None`` for any other column.
+        """
+        column = _stored_column(self, name)
+        if not isinstance(column, pd.Categorical):
             return None
-        if not isinstance(category, int | np.integer):
+        categories = column.categories
+        if not (categories.dtype == object or isinstance(categories.dtype, pd.StringDtype)):
             return None
-        hits = np.flatnonzero(categorical.codes == category)
-        count = len(hits)
-        if not count or hits[-1] - hits[0] + 1 != count:
-            return None
-        start = int(hits[0])
-        return slice(start, start + count)
+        codes = column.codes
+        mask: np.ndarray | None = None
+        for value in values:
+            try:
+                hits = codes == categories.get_loc(value)
+            except KeyError:
+                continue
+            mask = hits if mask is None else mask | hits
+        return np.zeros(len(codes), dtype=bool) if mask is None else mask
+
+    def _rows(self, mask: np.ndarray) -> "Laps":
+        """``self[mask]``, copied as one slice when the rows are one run.
+
+        Copying a run skips the gather of the boolean take (~0.4 ms); its
+        labels are the same on a plain or unit-step range index.
+        """
+        index = self.index
+        plain = type(index) is pd.Index or (isinstance(index, pd.RangeIndex) and index.step == 1)
+        if plain and mask.ndim == 1:  # 2-D for a duplicated column: pandas decides
+            run = _row_run(mask)
+            if run is not None:
+                return self._run_rows(run)
+        return cast("Laps", self[mask])
+
+    def _run_rows(self, run: slice) -> "Laps":
+        """The rows of ``run`` with their own memory, as a boolean take gives them.
+
+        Copy-on-write guards the numpy blocks of a slice only: the arrays of a masked
+        or category column stay writable views, so an edit of
+        ``picked["WindDirection"].to_numpy()`` reached the session table.
+        """
+        return cast("Laps", self.iloc[run].copy())
 
     @staticmethod
     def _normalize_driver_identifier(identifier: Any) -> str:
@@ -859,16 +897,27 @@ class Laps(pd.DataFrame):
         codes = [self._normalize_driver_identifier(i) for i in _identifier_items(identifiers)]
         names = [code.upper() for code in codes if not code.isdigit()]
         numbers = [code for code in codes if code.isdigit()]
-        mask = self["Driver"].isin(names).to_numpy(dtype=bool)
+        mask = self._category_mask("Driver", names)
+        if mask is None:
+            mask = self["Driver"].isin(names).to_numpy(dtype=bool)
         if numbers:
             mask = mask | self._driver_number_mask(numbers)
-        return self[mask]
+        return self._rows(mask)
 
     def _driver_number_mask(self, numbers: list[str]) -> np.ndarray:
         """Rows whose ``DriverNumber`` is one of ``numbers`` (digit strings)."""
         if "DriverNumber" not in self.columns:
             return np.zeros(len(self), dtype=bool)
         column = self["DriverNumber"]
+        if column.dtype == object and len(numbers) == 1:
+            # The session table's column: one comparison per row instead of
+            # two hash lookups (Nemea NM9: ~16 against ~180 us).
+            try:
+                mask = column.to_numpy() == numbers[0]
+            except (TypeError, ValueError):  # a value without a plain truth (pd.NA)
+                mask = None
+            if mask is not None and mask.any():
+                return mask
         if pd.api.types.is_numeric_dtype(column):
             column = column.astype("Int64").astype("string")
         elif not column.isin(numbers).any():
@@ -907,12 +956,13 @@ class Laps(pd.DataFrame):
 
     def pick_team(self, name):
         """Laps of one team (fastf1's exact ``Team == name``)."""
-        return self[self["Team"] == name]
+        mask = self._category_mask("Team", [name]) if isinstance(name, str) else None
+        return self[self["Team"] == name] if mask is None else self._rows(mask)
 
     def pick_teams(self, names):
         """Laps of the given teams: a name or any iterable of names, matched exactly."""
         if isinstance(names, str):
-            return self[self["Team"] == names]
+            return self.pick_team(names)
         return self[self["Team"].isin(list(names))]
 
     def pick_fastest(self, only_by_time=False):
@@ -926,11 +976,19 @@ class Laps(pd.DataFrame):
         """
         if self.empty or "LapTime" not in self.columns:
             return None
-        lap_times = _timedelta_ns(self["LapTime"])
+        # Nemea NM9: the two columns as stored, without a Series for each.
+        column = _stored_column(self, "LapTime")
+        if column is not None and column.dtype == _M8_NS:
+            lap_times = np.asarray(column).view("i8")
+        else:
+            lap_times = _timedelta_ns(self["LapTime"])
         usable = lap_times != _NAT_NS
         if not only_by_time:
             if "IsPersonalBest" in self.columns:
-                usable &= _true_flags(self["IsPersonalBest"])
+                flags = _stored_column(self, "IsPersonalBest")
+                if not isinstance(flags, np.ndarray) or flags.dtype != bool:
+                    flags = _true_flags(self["IsPersonalBest"])
+                usable &= flags
             else:
                 not_deleted = _not_deleted_mask(self)
                 if not_deleted is not None:
@@ -938,7 +996,7 @@ class Laps(pd.DataFrame):
         candidates = np.flatnonzero(usable)
         if not len(candidates):
             return None
-        fastest = self.iloc[int(candidates[np.argmin(lap_times[candidates])])]
+        fastest = self._ixs(int(candidates[np.argmin(lap_times[candidates])]))
         if isinstance(fastest, Lap):
             fastest.session = self.session
         return fastest
@@ -1197,8 +1255,12 @@ class Laps(pd.DataFrame):
     def telemetry(self):
         if self.empty:
             return _empty_telemetry(self.session)
-        drivers = self["Driver"].unique()
-        if len(drivers) > 1:
+        stored = _stored_column(self, "Driver")
+        if type(stored) is pd.Categorical:  # the session table's: count the codes
+            distinct = len(set(stored.codes.tolist()))
+        else:
+            distinct = len(self["Driver"].unique())
+        if distinct > 1:
             raise ValueError("Cannot retrieve telemetry for multiple drivers.")
         if self._telemetry_merged_available():
             tel = self._telemetry_merged()
@@ -1252,8 +1314,21 @@ class Laps(pd.DataFrame):
         source = session._memo.driver_source(driver)
         if source is not None and not getattr(source, "decodable", True):
             # Delphi D5: a lazy row ``load()`` has not read yet; the throwaway
-            # decode below is cheaper than reading it to hold.
-            source = None
+            # decode below is cheaper than reading it to hold. Nemea NM3: the
+            # second request for a driver reads the row to hold it, and the
+            # requests after that gather from it. A row is 11-17 MB, so a
+            # session holds those of the first drivers only.
+            held = getattr(session, "_merged_rows_held", None)
+            if type(held) is not dict:
+                held = session._merged_rows_held = {}
+            if not held.get(driver):
+                if driver not in held:
+                    held[driver] = False
+                    source = None
+                elif sum(held.values()) >= _MERGED_ROWS_HELD:
+                    source = None
+                else:
+                    held[driver] = True
         merged = getattr(source, "merged", None)
         if not callable(merged):
             return get_cache().get_driver_merged_frame(
@@ -1270,6 +1345,34 @@ class Laps(pd.DataFrame):
         except (KeyError, ValueError) as e:  # a corrupt row: the per-lap path decides
             logger.debug("Merged driver frame unavailable: %s", e, exc_info=True)
             return None
+
+    def _telemetry_refs(self) -> list[tuple[str, int]]:
+        """``(driver, lap number)`` of every row that has both, in row order.
+
+        Nemea FL1: the session table's columns (a category and a numeric one)
+        are read as stored, under 0.1 ms a race driver; two selections, ``dropna``
+        and a value at a time took ~1.1 ms, once per driver of a
+        ``car_data`` loop. Any other column takes that path.
+        """
+        drivers = _stored_column(self, "Driver")
+        laps = _stored_column(self, "LapNumber")
+        if type(drivers) is pd.Categorical:
+            numbers: Any = None
+            present: Any = None
+            if type(laps) is pd.arrays.IntegerArray:
+                numbers, present = laps._data, ~laps._mask
+            elif type(laps) is np.ndarray and laps.dtype.kind in "iuf":
+                numbers, present = laps, laps == laps  # noqa: PLR0124 - not NaN
+            if numbers is not None:
+                codes = drivers.codes
+                rows = present & (codes >= 0)
+                if not rows.all():
+                    codes, numbers = codes[rows], numbers[rows]
+                picked = codes.tolist()
+                names = {code: str(drivers.categories[code]) for code in set(picked)}
+                return [(names[c], int(n)) for c, n in zip(picked, numbers.tolist(), strict=True)]
+        refs_frame = self[["Driver", "LapNumber"]].dropna()
+        return [(str(d), int(n)) for d, n in zip(refs_frame["Driver"], refs_frame["LapNumber"])]
 
     def _telemetry_merged(self) -> "Telemetry | None":
         """Assemble all laps' telemetry with a single merged-dict DataFrame build.
@@ -1294,13 +1397,7 @@ class Laps(pd.DataFrame):
         entries: list[tuple[str, int, dict]] = []
         try:
             ultra_cold = session._resolve_telemetry_ultra_cold_mode(None)
-            # Vectorized refs in row order (same extraction the batch fetch
-            # path uses); iterrows built one Series per row (~30 ms per
-            # 78-lap driver).
-            refs_frame = self[["Driver", "LapNumber"]].dropna()
-            refs: list[tuple[str, int]] = [
-                (str(d), int(n)) for d, n in zip(refs_frame["Driver"], refs_frame["LapNumber"])
-            ]
+            refs = self._telemetry_refs()
 
             # Ithome U8: merged result memoization. Slices of Laps do not run
             # __init__, so the cache is read via getattr and stored lazily; the
@@ -1793,6 +1890,25 @@ def _column_array(frame: pd.DataFrame, position: int) -> Any:
     if _COLUMN_ARRAY is not None:
         return _COLUMN_ARRAY(frame, position)
     return cast(Any, frame)._ixs(position, axis=1)._values
+
+
+def _stored_column(frame: pd.DataFrame, name: str) -> Any:
+    """Column ``name`` as stored (:func:`_column_array`); None when absent or duplicated."""
+    try:
+        position = frame.columns.get_loc(name)
+    except KeyError:
+        return None
+    return _column_array(frame, position) if type(position) is int else None
+
+
+def _row_run(mask: np.ndarray) -> slice | None:
+    """The true rows of ``mask`` as one slice, when they are one run (else None)."""
+    hits = np.flatnonzero(mask)
+    count = len(hits)
+    if not count or hits[-1] - hits[0] + 1 != count:
+        return None
+    start = int(hits[0])
+    return slice(start, start + count)
 
 
 def _na_mask(values: Any) -> np.ndarray | None:
@@ -3563,6 +3679,11 @@ class Driver(DriverResult):
         self.session = session
         self.driver = driver
         self._prefetched_lap_data = prefetched_lap_data
+        _reset_driver_lookup_state(self)
+
+    def __setstate__(self, state):
+        """Unpickle: the lookup caches are not ``_metadata``, so pandas does not carry them."""
+        cast(Any, super()).__setstate__(state)
         _reset_driver_lookup_state(self)
 
     def _reconstruct(self, data=None, *args, **kwargs):

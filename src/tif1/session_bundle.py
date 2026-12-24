@@ -35,6 +35,7 @@ and offline.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
@@ -67,6 +68,17 @@ _BUNDLES_CAP = 32
 #: Stats cache key -> (built_at, bytes) of the bundles decoded in this process.
 _stats: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
 _STATS_CAP = 256
+
+
+def _after_fork_in_child() -> None:
+    """Forget the parent's downloads: no thread of a forked child finishes them."""
+    global _lock
+    _lock = threading.Lock()
+    _bundles.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def enabled() -> bool:

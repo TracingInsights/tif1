@@ -28,7 +28,7 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from .core_utils.json_utils import json_loads, parse_response_json
-from .core_utils.runtime import IS_EMSCRIPTEN
+from .core_utils.runtime import IS_EMSCRIPTEN, renew_locks_after_fork
 from .exceptions import DataNotFoundError, InvalidDataError, NetworkError
 from .retry import retry_with_backoff
 
@@ -744,6 +744,7 @@ class PayloadLoader:
 
 _url_loader: PayloadLoader | None = None
 _url_loader_lock = threading.Lock()
+renew_locks_after_fork(globals(), "_url_loader_lock")
 
 
 def get_url_loader() -> PayloadLoader:

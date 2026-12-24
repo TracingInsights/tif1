@@ -1,0 +1,45 @@
+{
+ "lib": "pandas",
+ "flags": [],
+ "medians": {
+  "control": {
+   "wall": 231.93,
+   "start": 23.63,
+   "import_tif1": 6.73,
+   "get_session": 172.13,
+   "laps": 2.32,
+   "pick": 0.56,
+   "fastest": 0.63,
+   "telemetry": 5.94,
+   "pick_to_tel": 7.26,
+   "shim": 1.0,
+   "exit": 18.51
+  },
+  "control_aa": {
+   "wall": 236.96,
+   "start": 23.73,
+   "import_tif1": 7.0,
+   "get_session": 177.85,
+   "laps": 2.34,
+   "pick": 0.57,
+   "fastest": 0.62,
+   "telemetry": 5.52,
+   "pick_to_tel": 6.82,
+   "shim": 1.0,
+   "exit": 19.07
+  },
+  "nf5": {
+   "wall": 232.0,
+   "start": 23.52,
+   "import_tif1": 6.78,
+   "get_session": 176.32,
+   "laps": 2.27,
+   "pick": 0.55,
+   "fastest": 0.63,
+   "telemetry": 3.31,
+   "pick_to_tel": 4.5,
+   "shim": 0.0,
+   "exit": 17.48
+  }
+ }
+}

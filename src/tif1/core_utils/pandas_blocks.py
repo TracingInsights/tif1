@@ -11,6 +11,7 @@ polars session never imports pandas: the import-time probes below need it.
 from __future__ import annotations
 
 import importlib
+import itertools
 from typing import Any, cast
 
 import numpy as np
@@ -48,6 +49,63 @@ def _frame_from_arrays(
             verify_integrity=False,
         ),
     )
+
+
+# -- string arrays without pyarrow's allocator (Nemea NF5) ---------------------
+#
+# The first allocation from pyarrow's default pool (mimalloc) maps an arena and
+# advises it for huge pages. On fragmented memory the kernel compacts inside
+# that page fault: 4-65 ms in a fresh process for a few bytes of strings.
+# ``pa.array`` also loads pyarrow's pandas shim on first use (~3 ms). The first
+# telemetry frame of a process needs one string column and one column Index:
+# both are built here over numpy buffers with a take from the system pool.
+
+_STR_DTYPE: Any = None  # pd.StringDtype("pyarrow", na_value=nan), resolved on first use
+
+
+def _str_array(labels: list[str], codes: np.ndarray) -> Any:
+    """pandas' default ``str`` array (pyarrow, NaN missing) of ``labels[codes]``.
+
+    A negative code is a missing value. Same type, values and offsets as
+    ``pa.array(labels, pa.large_string()).take(codes)``.
+    """
+    global _STR_DTYPE
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if _STR_DTYPE is None:
+        _STR_DTYPE = pd.StringDtype("pyarrow", na_value=np.nan)
+    encoded = [label.encode() for label in labels]
+    offsets = np.array([0, *itertools.accumulate(map(len, encoded))], dtype=np.int64)
+    values = pa.Array.from_buffers(
+        pa.large_string(),
+        len(encoded),
+        [None, pa.py_buffer(offsets), pa.py_buffer(b"".join(encoded))],
+        null_count=0,
+    )
+    codes = np.ascontiguousarray(codes, dtype=np.int32)
+    present = codes >= 0
+    nulls = len(codes) - int(np.count_nonzero(present))
+    valid = pa.py_buffer(np.packbits(present, bitorder="little")) if nulls else None
+    indices = pa.Array.from_buffers(
+        pa.int32(), len(codes), [valid, pa.py_buffer(codes)], null_count=nulls
+    )
+    strings = pc.take(values, indices, memory_pool=pa.system_memory_pool())
+    string_array: Any = pd.arrays.ArrowStringArray
+    return string_array(strings, dtype=_STR_DTYPE)
+
+
+def _str_index(columns: list[str]) -> pd.Index:
+    """``pd.Index(columns)``, without pandas' inference when it would give a ``str`` Index."""
+    if columns and all(type(name) is str for name in columns):
+        # What pandas infers for str labels under the current string options.
+        inferred = pd.api.types.pandas_dtype("str")
+        if getattr(inferred, "storage", None) == "pyarrow":
+            try:
+                return pd.Index(_str_array(columns, np.arange(len(columns))))
+            except UnicodeEncodeError:  # a lone surrogate: pandas decides
+                pass
+    return pd.Index(list(columns))
 
 
 # -- direct block assembly (Thebes TH2) ---------------------------------------
@@ -95,7 +153,7 @@ def _shared_column_index(columns: list[str]) -> pd.Index:
     if index is None:
         if len(_COLUMN_INDEX_CACHE) >= _COLUMN_INDEX_CACHE_MAX:
             _COLUMN_INDEX_CACHE.clear()
-        index = pd.Index(list(columns))
+        index = _str_index(columns)
         _COLUMN_INDEX_CACHE[key] = index
     return index
 
@@ -322,12 +380,12 @@ def _probe_direct_blocks() -> bool:
             np.array([250.0, 251.5, 252.0]),
             pd.arrays.IntegerArray(np.array([7, 8, 8]), np.zeros(3, dtype=bool)),
             np.array([False, True, False]),
-            pd.Series(["1", None, "44"]).array,
+            _str_array(["1", "44"], np.array([0, -1, 1])),
             np.full(3, "VER", dtype=object),
             pd.arrays.IntegerArray(np.full(3, 5), np.zeros(3, dtype=bool)),
         ]
         direct = _direct_frame_from_columns(arrays, columns, 3)
-        public = _frame_from_arrays(arrays, columns, 3)
+        public = _frame_from_arrays(arrays, columns, 3, column_index=_str_index(columns))
         # Block classes and value types must match too (a NumpyBlock over a
         # raw m8 ndarray would compare equal yet misbehave on arithmetic).
         direct_kinds = sorted(

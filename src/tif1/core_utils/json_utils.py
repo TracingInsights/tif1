@@ -95,7 +95,8 @@ if os.environ.get("TIF1_DISABLE_NATIVE", "").strip().lower() not in {"1", "true"
 
 NATIVE_TELEMETRY_DECODER_AVAILABLE = _native_decode_telemetry is not None
 #: ``tif1_native.lz4_frame_decompress_into(src, dst) -> int`` (tif1-native >= 0.2.1:
-#: an lz4 frame decoded into a caller-owned buffer, GIL released), or None.
+#: an lz4 frame decoded into a caller-owned buffer, GIL released), or None. Only
+#: the tests of the extension use it since Nemea NM1.
 NATIVE_LZ4_DECOMPRESS_INTO: Any = getattr(_native_module, "lz4_frame_decompress_into", None)
 #: ``tif1_native.tel_integ`` / ``tel_accx`` / ``tel_lateral`` / ``tel_spline`` /
 #: ``tel_interp`` / ``tel_apply`` (Naxos N7: the ``tel.v2`` columnar file

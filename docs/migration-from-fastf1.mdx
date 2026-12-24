@@ -89,7 +89,8 @@ The details:
 - **Errors.** `load()` reports no telemetry error. A failed request writes a warning to the log when the code reads the lap. The lap then has an empty telemetry frame, and no exception is raised. The eager load has the same per-lap behavior, but its warnings occur in `load()`. A failed background request is sent again at the first access of the lap. A failed one-lap request is also sent again, with the usual retries.
 - **Cache.** The cache gets the telemetry of a driver when the code reads that driver. A lap that is fetched alone goes to the payload cache only. A later process builds its frame from that payload. `fetch_all_laps_telemetry()` fetches the remaining drivers.
 - **Work without a network.** In `offline_mode`, or without a network, a driver that was not read gives an empty frame and a warning. Fetch all the telemetry while the network is available. Use `session.load(telemetry="eager")`, or call `session.fetch_all_laps_telemetry()` after `load()`.
-- **Warm cache.** On a cached session, the time of the first lap access includes the read of the driver rows. A polars `load()` is then faster, and the first lap loop is slower by the same amount. A cached session never fetches one lap alone.
+- **Loop over the drivers.** After `load()`, a cold loop can read the fastest lap, or the same lap number, of each driver. When it follows the driver order of the laps table, the laps of the next drivers are fetched at the same time. The config key `lazy_telemetry_lookahead` set to `0` turns this off.
+- **Warm cache.** On a cached session, `load()` reads no telemetry. The first read of one lap of a driver builds that lap from its cached payload. The second lap of the driver, or a read of all its laps, reads the cache row of the driver. The time of the first lap access includes these reads. A polars `load()` is then faster, and the first lap loop is slower by the same amount. A cached session never fetches one lap alone from the network.
 
 To get the fastf1 behavior, use one of these:
 
@@ -222,7 +223,7 @@ except NotImplementedError as exc:
 ```
 
 ### 8. Polars Backend
-With `lib="polars"`, the session returns polars classes with the fastf1 methods: `PolarsLaps`, `PolarsLap`, `PolarsTelemetry`, `PolarsSessionResults`, and `PolarsDriver`. Time columns are `Duration("ns")`, and `LapStartDate` and `Date` are `Datetime("ns")`. A polars `filter()`, `select()`, `sort()`, or `with_columns()` returns a plain `polars.DataFrame`. The `df.f1` namespace gives the tif1 methods back.
+With `lib="polars"`, the session returns polars classes with the fastf1 methods: `PolarsLaps`, `PolarsLap`, `PolarsTelemetry`, `PolarsSessionResults`, and `PolarsDriver`. `session.event` is a `PolarsEvent` with `datetime` dates, and `event.to_pandas()` returns the pandas `Event`. Time columns are `Duration("ns")`, and `LapStartDate` and `Date` are `Datetime("ns")`. A polars `filter()`, `select()`, `sort()`, or `with_columns()` returns a plain `polars.DataFrame`. The `df.f1` namespace gives the tif1 methods back.
 
 ```python
 import polars as pl

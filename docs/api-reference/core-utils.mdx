@@ -216,7 +216,7 @@ def polars_to_pandas(
 ) -> pd.DataFrame
 ```
 
-Convert a polars DataFrame to pandas using zero-copy Arrow conversion. This function uses `df.to_pandas()` with PyArrow extension arrays to maintain Arrow memory layout in pandas, enabling zero-copy semantics. `pyarrow` is a runtime dependency of `tif1`, so this conversion needs no extra install.
+Convert a polars DataFrame to pandas using zero-copy Arrow conversion. This function uses `df.to_pandas()` with PyArrow extension arrays to maintain Arrow memory layout in pandas, enabling zero-copy semantics. `pyarrow` is a runtime dependency of `tif1`, so this conversion needs no extra install. Frames of up to 100,000 rows convert on one thread. Larger frames use the pyarrow thread pool.
 
 **Parameters:**
 - `df` (`pl.DataFrame`): polars DataFrame to convert. Supports all polars data types including nested types (List, Struct), categoricals, and temporal types.

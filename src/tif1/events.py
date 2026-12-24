@@ -10,7 +10,6 @@ import threading
 import time
 import unicodedata
 import warnings
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache, lru_cache
 from pathlib import Path
@@ -22,7 +21,7 @@ from .cache import get_cache
 from .config import get_config
 from .core_utils.constants import EVENT_NAME_ALIASES, F1_API_FIRST_YEAR, MIN_YEAR
 from .core_utils.lazy_import import lazy_pattern
-from .core_utils.runtime import THREADS_AVAILABLE
+from .core_utils.runtime import THREADS_AVAILABLE, renew_locks_after_fork
 from .exceptions import (
     CacheError,
     DataNotFoundError,
@@ -331,7 +330,6 @@ _RESOLUTION_MEMO_MAX = 1024
 _LogLine = tuple[int, str, tuple[Any, ...]]
 
 
-@dataclass(slots=True)
 class _YearSchedule:
     """Per-process memo of one season's converted schedule.
 
@@ -343,22 +341,32 @@ class _YearSchedule:
     the matched event (None when nothing matched) and the log line the first
     resolution emitted, replayed on every hit. Both memos live on the record,
     so a schedule refresh that changes the calendar (a new record) drops them.
+    ``generation`` is the refresh generation the record was built from; a
+    background refresh that lands bumps the season's generation so the memo
+    re-reads the row. A plain slotted class: the ``dataclass`` decorator
+    costs ~0.6 ms per process (Nemea NF2).
     """
 
-    payload: dict[str, Any]
-    events: tuple[str, ...]
-    expires_at: float
-    sessions: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    resolutions: dict[tuple[str, bool], tuple[str | None, _LogLine | None]] = field(
-        default_factory=dict
-    )
-    # Refresh generation the record was built from; a background refresh
-    # that lands bumps the season's generation so the memo re-reads the row.
-    generation: int = 0
+    __slots__ = ("events", "expires_at", "generation", "payload", "resolutions", "sessions")
+
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        events: tuple[str, ...],
+        expires_at: float,
+        generation: int = 0,
+    ) -> None:
+        self.payload = payload
+        self.events = events
+        self.expires_at = expires_at
+        self.generation = generation
+        self.sessions: dict[str, tuple[str, ...]] = {}
+        self.resolutions: dict[tuple[str, bool], tuple[str | None, _LogLine | None]] = {}
 
 
 _year_schedules: dict[int, _YearSchedule] = {}
 _year_schedules_lock = threading.Lock()
+renew_locks_after_fork(globals(), "_year_schedules_lock")
 
 
 def _schedule_ttl_seconds() -> float:

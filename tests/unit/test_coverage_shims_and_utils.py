@@ -132,9 +132,10 @@ def test_backend_conversion_error_paths(monkeypatch):
         conv.pandas_to_polars(dataframe)
 
     bad_df = SimpleNamespace(
-        to_pandas=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))  # noqa: ARG005
+        height=1,
+        to_pandas=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),  # noqa: ARG005
     )
-    with pytest.raises(ValueError, match="Failed to convert polars DataFrame to pandas"):
+    with pytest.raises(ValueError, match="Failed to convert polars DataFrame to pandas: boom"):
         conv.polars_to_pandas(bad_df)  # type: ignore[ty:invalid-argument-type]
 
     with pytest.raises(ValueError, match="Invalid target_backend"):

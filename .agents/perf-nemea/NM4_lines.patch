@@ -1,0 +1,10 @@
+--- a/src/tif1/core.py
++++ b/src/tif1/core.py
+@@ -1259,6 +1259,7 @@
+         # Frames the memo builds lazily from decoded driver rows (Pergamon Q1)
+         # get this session attached exactly like eagerly built ones.
+         self._memo.frame_adopter = self._adopt_telemetry_frame
++        self._memo.lap_clock = self._lap_clock
+         self._fastest_lap_tel_ref: tuple[str, int] | None = None
+         self._fastest_lap_tel_df: DataFrame | None = None
+         # The last ``_assemble_telemetry_batch``: its key, the payloads the key's

@@ -267,7 +267,7 @@ export TIF1_LOAD_TELEMETRY_LAZY=false
 
 ### TIF1_LAZY_TELEMETRY_LOOKAHEAD
 
-The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. `-1` fetches all the drivers that are not loaded. `0` turns the background fetch off.
+The number of drivers that a cold lazy load fetches in the background. This starts when the code reads the drivers in the order of the laps table. `-1` fetches all the drivers that are not loaded. `0` turns the background fetch off, and also the one-lap fetches ahead of a loop over the drivers.
 
 ```bash
 export TIF1_LAZY_TELEMETRY_LOOKAHEAD=1
