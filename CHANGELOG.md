@@ -7,6 +7,47 @@ The project uses semantic versioning. Release dates are listed in `YYYY-MM-DD` f
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
+### Summary
+
+**`session.load()` no longer fetches telemetry.** It loads laps, weather and
+race control messages. The telemetry of a driver is fetched when the script
+first reads it. The frames are the same. Before work without a network, run
+`session.load(telemetry="eager")` or `session.fetch_all_laps_telemetry()` while
+you are online. `load_telemetry_lazy=False` (`TIF1_LOAD_TELEMETRY_LAZY=false`)
+brings the old behaviour back for every call. All differences are listed in
+[Lazy telemetry in `load()`](https://github.com/TracingInsights/tif1/blob/main/COMPATIBILITY.md#lazy-telemetry-in-load).
+
+**This version replaces `orjson` with `meteorjson`.** The newest
+orjson, which earlier versions of tif1 install, has published security faults
+and no fixed version, so please upgrade.
+
+The other changes that can affect a script:
+
+- `session.event` on a polars session is a `tif1.PolarsEvent`, not a pandas
+  object. Pandas sessions do not change.
+- tif1 no longer installs orjson. A script that imports it must install it.
+- The minimum versions of pandas, polars, niquests, pydantic, pyarrow and other
+  dependencies are higher (see Changed).
+
+The rest is five performance rounds and fixes. Some measured results, each
+against the version before its round:
+
+- Cold 2025 Bahrain race: `load()` takes 0.13 s instead of 8.5 s. With the
+  telemetry of four drivers, the script takes 3.0 s instead of 10.0 s.
+- Cold loop over the laps and results of a 24-race season: 2.2 s instead of
+  3.7 s on pandas.
+- Warm cache, `load()` and the fastest laps of all drivers with telemetry:
+  277 ms instead of 338 ms on pandas, 171 ms instead of 217 ms on polars, with
+  135 MB of memory instead of 370 MB on pandas and 88 MB instead of 357 MB on
+  polars.
+- Every session chart drawn twice: 5.6 s instead of 13.5 s.
+
+The fixes include forked worker processes that could get the lap of another
+worker, processes that blocked each other on a shared cache, and sessions that
+could not be pickled.
+
 ### Security
 
 - tif1 now reads and writes JSON with `meteorjson` instead of `orjson`.
@@ -486,9 +527,9 @@ lap of one driver are unchanged.
   `tel_apply`) are in `native/` (crate version 0.3.0) but not released:
   they ship in `tif1-native` 0.3.0, and until it is installed the columnar
   reader stays on the lap JSON.
-- Minimum versions raised: pandas 3.1.2, polars 2.2.0, niquests 3.21.3, orjson
-  3.13.0, pydantic 2.14.4, pyarrow 26.0.1, rapidfuzz 3.14.7, nest-asyncio2
-  1.7.4 and typer 0.28.0. typer stays below 0.29, which imports pydantic in
+- Minimum versions raised: pandas 3.1.2, polars 2.2.0, niquests 3.21.3,
+  pydantic 2.14.4, pyarrow 26.0.1, rapidfuzz 3.14.7, nest-asyncio2 1.7.4 and
+  typer 0.28.0. typer stays below 0.29, which imports pydantic in
   every command. The browser (Pyodide) floors do not change. The upgrade is not
   a speed-up: `get_session` on polars takes about 2% longer (126 -> 129 ms).
 - The bar charts return a figure that is laid out but not drawn. `savefig`,

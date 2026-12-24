@@ -130,10 +130,14 @@ If critical issues are found:
 
 ## Version-Specific Notes
 
-### Next release (lazy telemetry by default)
-- [ ] Confirm `session.load()` fetches no telemetry (`load_telemetry_lazy` defaults to `True`), the first access of a lap of a driver fetches that driver's laps in one wave, and `load(telemetry="eager")` / `load_telemetry_lazy=False` fetch every lap in `load()`
-- [ ] Confirm the release notes put the behaviour change first, with the offline recipe (`load(telemetry="eager")` or `fetch_all_laps_telemetry()` while online) and the link to `COMPATIBILITY.md` "Lazy telemetry in `load()`"
-- [ ] Consider a minor version bump: the default of a public call changed
+### v0.12.0 (lazy telemetry by default, meteorjson, five performance rounds)
+- [ ] Validate `import tif1` and `tif1.__version__ == "0.12.0"`
+- [ ] Confirm `session.load()` fetches no telemetry (`load_telemetry_lazy` defaults to `True`), the first read of several laps of a driver fetches that driver's laps in one wave, and `load(telemetry="eager")` / `load_telemetry_lazy=False` fetch every lap in `load()`
+- [ ] Confirm the release notes put the behaviour change first, with the offline recipe and the link to `COMPATIBILITY.md`
+- [ ] Confirm a plain install brings `meteorjson` and not `orjson`, and the Pyodide smoke test passes with the orjson that Pyodide ships
+- [ ] Confirm a cache written by 0.11.3 gives the same laps, results and telemetry
+- [ ] Confirm `session.event` is a `PolarsEvent` on polars and the pandas `Event` on pandas
+- [ ] Confirm `tif1-native` 0.2.1 installs as the dependency (0.3.0 is not released; the columnar reader stays off)
 
 ### v0.11.3 (Delphi and Elis performance rounds, session state from session_info.json)
 - [ ] Validate `import tif1` and `tif1.__version__ == "0.11.3"`
