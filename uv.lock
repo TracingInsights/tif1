@@ -2501,7 +2501,7 @@ wheels = [
 
 [[package]]
 name = "tif1"
-version = "0.11.3"
+version = "0.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "lz4", marker = "python_full_version < '3.15'" },
