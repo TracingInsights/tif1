@@ -15,7 +15,8 @@ for its files at once.
     PYTHONPATH=src python tools/data/build_formats_index.py --repo-dir ~/data/2025 --check
 
 ``--check`` writes nothing and exits 1 when the index on disk does not list what the folder holds
-(``built_at`` is not compared). ``--out`` names another file (default
+(``built_at`` is not compared). ``--git`` lists the files of git's index instead of the disk, for a
+sparse checkout: ``git add`` the new files first. ``--out`` names another file (default
 ``{repo-dir}/formats.v1.json``).
 
 Pitfalls: it reads folder listings only, never a file body, so a damaged file is listed; run the
@@ -26,6 +27,7 @@ was listed stays "published" in every cache that saw it, so do not delete publis
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,33 +44,46 @@ from tif1.published_formats import (
 LAP_SUFFIX = "_tel.json"
 
 
-def session_formats(folder: Path) -> list[str]:
-    """The formats that the session folder ``folder`` holds completely."""
-    formats = [SESSION_BUNDLE] if (folder / BUNDLE_FILE).is_file() else []
-    laps = 0
-    complete = True
-    for driver in sorted(p for p in folder.iterdir() if p.is_dir()):
-        names = {p.name for p in driver.iterdir()}
-        for lap_file in {name.removesuffix(".gz") for name in names}:
-            number = lap_file.removesuffix(LAP_SUFFIX)
-            if lap_file.endswith(LAP_SUFFIX) and number.isdigit():
-                laps += 1
-                first = columnar_chunk_first_lap(int(number))
-                if columnar_file_path(driver.name, first).rsplit("/", 1)[-1] not in names:
-                    complete = False
-    if laps and complete:
+def listed_files(repo_dir: Path, *, git: bool = False) -> list[str]:
+    """The files of the checkout, relative to it: on disk, or in git's index (``--git``)."""
+    if git:
+        command = ["git", "-C", str(repo_dir), "ls-files", "-z"]
+        done = subprocess.run(command, check=True, capture_output=True)
+        return done.stdout.decode("utf-8").split("\0")
+    patterns = ("*/*/*", "*/*/*/*")
+    return [
+        path.relative_to(repo_dir).as_posix()
+        for pattern in patterns
+        for path in repo_dir.glob(pattern)
+    ]
+
+
+def session_formats(files: set[str]) -> list[str]:
+    """The formats that a session holds completely (``files``: paths below its folder)."""
+    formats = [SESSION_BUNDLE] if BUNDLE_FILE in files else []
+    wanted = set()
+    for path in files:
+        driver, _, name = path.partition("/")
+        number = name.removesuffix(".gz").removesuffix(LAP_SUFFIX)
+        if name.removesuffix(".gz").endswith(LAP_SUFFIX) and number.isdigit():
+            wanted.add(columnar_file_path(driver, columnar_chunk_first_lap(int(number))))
+    if wanted and wanted <= files:
         formats.append(COLUMNAR_TELEMETRY)
     return formats
 
 
-def build(repo_dir: Path) -> dict[str, list[str]]:
+def build(repo_dir: Path, *, git: bool = False) -> dict[str, list[str]]:
     """``{"{gp}/{session}": formats}`` of every session folder of the checkout."""
-    sessions: dict[str, list[str]] = {}
-    for drivers in sorted(repo_dir.glob("*/*/drivers.json")):
-        folder = drivers.parent
-        formats = session_formats(folder)
+    folders: dict[str, set[str]] = {}
+    for path in listed_files(repo_dir, git=git):
+        parts = path.split("/", 2)
+        if len(parts) == 3:
+            folders.setdefault(f"{parts[0]}/{parts[1]}", set()).add(parts[2])
+    sessions = {}
+    for name, files in sorted(folders.items()):
+        formats = session_formats(files) if "drivers.json" in files else []
         if formats:
-            sessions[f"{folder.parent.name}/{folder.name}"] = formats
+            sessions[name] = formats
     return sessions
 
 
@@ -77,9 +92,10 @@ def main() -> int:
     parser.add_argument("--repo-dir", required=True, type=Path)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--git", action="store_true", help="list git's index, not the disk")
     args = parser.parse_args()
     out = args.out or args.repo_dir / INDEX_FILE
-    sessions = build(args.repo_dir)
+    sessions = build(args.repo_dir, git=args.git)
     counts = {
         name: sum(name in formats for formats in sessions.values())
         for name in (SESSION_BUNDLE, COLUMNAR_TELEMETRY)

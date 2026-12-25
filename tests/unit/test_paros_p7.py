@@ -570,6 +570,10 @@ def test_the_index_builder_lists_what_a_checkout_holds_completely(tmp_path, monk
         "Test Grand Prix/Qualifying": [SESSION_BUNDLE],
         "Test Grand Prix/Race": [SESSION_BUNDLE, COLUMNAR_TELEMETRY],
     }
+    on_disk = module.build(tmp_path)
+    for command in (["init", "-q"], ["add", "--force", "."]):
+        subprocess.run(["git", "-C", str(tmp_path), *command], check=True)
+    assert module.build(tmp_path, git=True) == on_disk
     monkeypatch.setattr(sys, "argv", ["tool", "--repo-dir", str(tmp_path)])
     assert module.main() == 0
     written = published_formats.decode_index((tmp_path / INDEX_FILE).read_bytes())
