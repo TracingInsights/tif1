@@ -1745,23 +1745,39 @@ def get_testing_event(
     Raises:
         ValueError: ``backend="ergast"`` (Ergast has no testing events) or no such test.
     """
+    return _get_event_for_year(year, _testing_event_name(year, test_number, backend), backend)
+
+
+def _testing_event_name(year: int, test_number: int, backend: ScheduleBackend | None) -> str:
+    """``EventName`` of the ``test_number``-th testing event, without pandas.
+
+    The rows of ``get_event_schedule(year, backend=backend)`` whose ``EventFormat``
+    is ``"testing"``, in a stable sort on the ``EventDate`` day (a missing date
+    last), as the schedule frame orders them. A polars script that calls
+    :func:`get_testing_session` then never imports pandas (Paros P10).
+    """
     if backend == "ergast":
         raise ValueError("The 'ergast' backend does not support testing events.")
-    schedule = get_event_schedule(year, include_testing=True, backend=backend)
-    if schedule.empty or "EventFormat" not in schedule.columns:
-        raise ValueError(f"Testing event number {test_number} does not exist in {year}")
-    testing = schedule.loc[schedule["EventFormat"] == "testing"]
-    if "EventDate" in testing.columns:
-        testing = testing.sort_values("EventDate", kind="stable")
+    testing: list[tuple[bool, str, str]] = []
+    for event_name, metadata in _schedule_event_metadata(year, backend):
+        row = metadata or {}
+        if row.get("EventFormat", "conventional") != "testing":
+            continue
+        date = row.get("EventDate")
+        day = date.split("T")[0] if date and isinstance(date, str) else ""
+        testing.append((not day, day, str(row.get("EventName", event_name))))
+    testing.sort(key=lambda item: item[:2])
     if test_number < 1 or test_number > len(testing):
         raise ValueError(f"Testing event number {test_number} does not exist in {year}")
-    event_name = str(testing.iloc[test_number - 1]["EventName"])
-    return _get_event_for_year(year, event_name, backend)
+    return testing[test_number - 1][2]
 
 
 def get_testing_session(
     year: int, test_number: int, session_number: int, *, backend: ScheduleBackend | None = None
 ):
     """Session ``session_number`` (1-based) of a pre-season testing event."""
-    event = get_testing_event(year, test_number, backend=backend)
-    return event.get_session(session_number)
+    from .core import get_session
+
+    event_name = _testing_event_name(year, test_number, backend)
+    session_name = _event_session_name(year, event_name, session_number, backend)
+    return get_session(year, event_name, session_name, backend=backend)

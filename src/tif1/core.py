@@ -71,12 +71,14 @@ from .core_utils.helpers import (
     _encode_url_component,
     _filter_valid_laptimes,
     _get_lap_column,
+    _grouped_telemetry_frames,
     _is_empty_df,
     _merge_telemetry_payloads,
     _normalize_lap_payload,
     _normalize_lap_payload_polars,
     _not_deleted_mask,
     _numeric_seconds_to_timedelta,
+    _polars_joined_telemetry_frames,
     _process_lap_df,
     _process_polars_laps,
     _rename_columns,
@@ -578,6 +580,25 @@ def _forget_first_wave_slots(ahead: dict[str, Any]) -> None:
             held = first_wave._slots.get(url)
             if held is not None and held is slot():
                 first_wave._slots.pop(url, None)
+
+
+def _fastest_lap_rows_to_keep(session: Any, frames: list[tuple[Any, ...]]) -> list[tuple[str, int]]:
+    """The drivers' fastest laps among ``frames`` whose payloads are stored as columnar files.
+
+    Paros P3: those laps also get a payload row (``Cache.keep_lap_rows``), so a
+    later polars process reads them alone without numpy. Empty when no file
+    body of the session was stored in this process.
+    """
+    laps = getattr(session, "_laps", None)
+    async_fetch = sys.modules.get("tif1.async_fetch")
+    if (
+        laps is None
+        or async_fetch is None
+        or not async_fetch.stored_file_bodies(session.year, session.gp, session.session)
+    ):
+        return []
+    built = {(str(driver), int(lap)) for driver, lap, _ in frames}
+    return [ref for ref in _personal_best_laps(laps, session.lib).items() if ref in built]
 
 
 def _personal_best_laps(laps: Any, lib: str) -> dict[str, int]:
@@ -1333,7 +1354,7 @@ class Session:
 
         self.year = year
         self.gp = _encode_url_component(gp_name)
-        self.session = _encode_url_component(session)
+        self.session = _session_folder(year, session)
         self.enable_cache = resolved_enable_cache
         self.lib = resolved_lib
         self._laps = None
@@ -2337,6 +2358,17 @@ class Session:
         ]
         import concurrent.futures  # lazy: cold lazy waves only
 
+        if len(items) > 1:
+            # Paros P4: the stream starts a lap when a slot is free, so the
+            # wave's columnar files would start a few at a time.
+            from .async_fetch import _start_wave_driver_files
+
+            _start_wave_driver_files(
+                [request for _ref, request in items],
+                [True] * len(items),
+                self.enable_cache and not ultra_cold,
+                not ultra_cold,
+            )
         futures = stream.request(items)
         self._queue_lazy_lookahead(stream, wave)
         concurrent.futures.wait(futures)
@@ -2636,6 +2668,26 @@ class Session:
             self._session_tables_prefetched = True
             if write_cache:
                 self._mark_session_cache_populated()
+
+    def _session_laptimes_known_missing(self) -> bool:
+        """Whether every CDN refused this session's ``session_laptimes.json`` recently.
+
+        The laps wave records that verdict when the file is missing everywhere (some
+        testing days). The laptime fetch that follows asked every mirror again on a
+        cold session, whose fetches skip cache reads; the verdict is an in-memory
+        lookup once the cache holds it, so the per-driver files start at once
+        (Paros P10).
+        """
+        if not self.enable_cache or bool(config.get("ci_mode", False)):
+            return False
+        try:
+            return bool(
+                get_cache().is_known_missing(
+                    f"{self.year}/{self.gp}/{self.session}/{SESSION_LAPTIMES_PATH}"
+                )
+            )
+        except Exception:  # a cache that cannot answer never blocks the fetch
+            return False
 
     def _cold_tables_wave_pending(self) -> bool:
         """Whether a raw fastest-lap lookup must still fetch drivers.json and the laptimes.
@@ -3802,8 +3854,10 @@ class Session:
 
     @property
     def session_name(self) -> str:
-        """Session name as the schedule spells it (``session`` is its URL-encoded form)."""
-        return unquote(self.session)
+        """Session name as the schedule spells it (``session`` is its URL-encoded folder)."""
+        name = unquote(self.session)
+        # The 2021 sprints: see `_session_folder`.
+        return "Sprint" if self.year == 2021 and name == "Sprint Qualifying" else name
 
     @property
     def date(self):
@@ -4897,7 +4951,12 @@ class Session:
             missing_drivers.append(driver_code)
 
         session_payload = self._get_local_payload(SESSION_LAPTIMES_PATH)
-        if prefer_session_payload and session_payload is None and missing_drivers:
+        if (
+            prefer_session_payload
+            and session_payload is None
+            and missing_drivers
+            and not self._session_laptimes_known_missing()
+        ):
             session_result: dict[str, Any] | None = None
             session_results = (
                 self._cached_payloads_sync([SESSION_LAPTIMES_PATH]) if use_cache else None
@@ -5097,7 +5156,12 @@ class Session:
             missing_drivers.append(driver_code)
 
         session_payload = self._get_local_payload(SESSION_LAPTIMES_PATH)
-        if prefer_session_payload and session_payload is None and missing_drivers:
+        if (
+            prefer_session_payload
+            and session_payload is None
+            and missing_drivers
+            and not self._session_laptimes_known_missing()
+        ):
             session_result: dict[str, Any] | None = None
             session_results = (
                 self._cached_payloads_sync([SESSION_LAPTIMES_PATH]) if use_cache else None
@@ -5959,6 +6023,8 @@ class Session:
             # H8: neither does a first load the payload cache serves.
             tier_frame = self._laps_from_frame_tier()
             cached_build = None if tier_frame is not None else self._laps_from_cached_payloads()
+            if tier_frame is None and cached_build is None and config.get("session_bundle", False):
+                cached_build = self._laps_from_session_bundle()
             if tier_frame is not None:
                 self._laps = tier_frame
             elif cached_build is not None:
@@ -6145,7 +6211,53 @@ class Session:
             if results is None:
                 return None  # something to fetch: the async wave does it
             self._remember_laps_wave(paths, results, write_cache=self.enable_cache)
+        return self._laps_after_wave(ultra_cold_enabled)
 
+    def _laps_from_session_bundle(self) -> DataFrame | None:
+        """The first laps load without an event loop when the session bundle carries its wave.
+
+        Paros P9: with ``session_bundle`` on, the laps wave of a cold session
+        (``drivers.json``, the session laptimes and the requested weather and
+        race-control tables) is one download, which the first wave of
+        ``get_session`` started. :meth:`laps_async` took its members through
+        ``fetch_multiple_async`` (the asyncio import, an event loop, executor
+        hops) although no request was left to send. Here they are read as that
+        pipeline reads them (parsed, validated unless ultra-cold, memoized; the
+        bundle's writer fills the cache) and the rest runs through the
+        synchronous twins.
+        Returns None, having memoized nothing, when bundles are off, the cache
+        holds the session, or a table of the wave is not a valid member (no
+        bundle, absent, unreadable, failed validation): the caller then runs
+        :meth:`laps_async`, which reads the same download.
+        """
+        if self._ergast_only or config.get("offline_mode", False):
+            return None
+        if self._session_cache_available():
+            return None
+        # As laps_async: a cold session is ultra-cold by default (no validation).
+        ultra_cold = self._resolve_ultra_cold_mode(None)
+        paths = self._laps_wave_paths()
+        if len(paths) < 2:
+            return None
+        from . import session_bundle
+
+        if not session_bundle.enabled() or not all(map(session_bundle.is_member, paths)):
+            return None
+        loader = self._payload_loader
+        results: list[Any] = []
+        try:
+            for path in paths:
+                data = loader._bundle_member(path)
+                if data is None:
+                    return None
+                results.append(data if ultra_cold else loader._validate_payload(path, data))
+        except (DataNotFoundError, InvalidDataError, TypeError, ValueError):
+            return None
+        self._remember_laps_wave(paths, results, write_cache=self.enable_cache)
+        return self._laps_after_wave(ultra_cold)
+
+    def _laps_after_wave(self, ultra_cold_enabled: bool) -> DataFrame:
+        """The laps build once the wave's tables are in the memo (no event loop)."""
         driver_requests = self._laps_driver_requests()
         if driver_requests is None:
             return _create_empty_df(self.lib)
@@ -7976,7 +8088,13 @@ class Session:
         """The lap's frame built from a memoized or SQLite-cached payload (no request)."""
         payload = self._get_telemetry_payload(driver, lap_num)
         if payload is None:
-            cached = get_cache().get_telemetry(self.year, self.gp, self.session, driver, lap_num)
+            cache = get_cache()
+            read = cache.get_telemetry
+            if self.lib == "polars" and sys.modules.get("numpy") is None:
+                # Paros P3: a lap only a stored columnar file holds needs numpy;
+                # the driver's frame row answers it instead.
+                read = getattr(cache, "get_telemetry_row", read)
+            cached = read(self.year, self.gp, self.session, driver, lap_num)
             if not isinstance(cached, dict) or not cached:
                 return None
             payload = cached
@@ -8325,20 +8443,31 @@ class Session:
             )
 
             with _suspend_gc(promote=True):
-                for (driver, lap_num), result in zip(lap_info, results):
+                grouped = self._grouped_lap_frames(
+                    [
+                        (*ref, result.get("tel") if isinstance(result, dict) else None)
+                        for ref, result in zip(lap_info, results)
+                    ]
+                )
+                for position, ((driver, lap_num), result) in enumerate(zip(lap_info, results)):
                     if result is not None and isinstance(result, dict):
                         tel_data = result.get("tel", {})
                         if tel_data:
                             self._remember_telemetry_payload(driver, lap_num, tel_data)
-                            tel_df = _create_telemetry_df(
-                                tel_data,
-                                driver,
-                                lap_num,
-                                self.lib,
-                                clock=self._lap_clock(driver, lap_num),
-                            )
-                            if tel_df is not None and not _is_empty_df(tel_df, self.lib):
-                                tel_df = self._session_telemetry(tel_df, driver)
+                            tel_df = grouped.get(position)
+                            if tel_df is None:
+                                tel_df = _create_telemetry_df(
+                                    tel_data,
+                                    driver,
+                                    lap_num,
+                                    self.lib,
+                                    clock=self._lap_clock(driver, lap_num),
+                                )
+                                if tel_df is not None and not _is_empty_df(tel_df, self.lib):
+                                    tel_df = self._session_telemetry(tel_df, driver)
+                                else:
+                                    tel_df = None
+                            if tel_df is not None:
                                 self._memo.set("telemetry_df", (driver, lap_num), tel_df)
                                 telemetry_map[(driver, lap_num)] = tel_df
                                 if self.enable_cache:
@@ -8371,16 +8500,52 @@ class Session:
         """
         materialized_frames: list[tuple[str, int, DataFrame]] = []
         with _suspend_gc(promote=True):
-            for driver, lap_num, tel_payload in cached_tels:
-                tel_df = _create_telemetry_df(
-                    tel_payload, driver, lap_num, self.lib, clock=self._lap_clock(driver, lap_num)
-                )
-                if tel_df is not None and not _is_empty_df(tel_df, self.lib):
+            grouped = self._grouped_lap_frames(cached_tels)
+            for position, (driver, lap_num, tel_payload) in enumerate(cached_tels):
+                tel_df = grouped.get(position)
+                if tel_df is None:
+                    tel_df = _create_telemetry_df(
+                        tel_payload,
+                        driver,
+                        lap_num,
+                        self.lib,
+                        clock=self._lap_clock(driver, lap_num),
+                    )
+                    if tel_df is None or _is_empty_df(tel_df, self.lib):
+                        continue
                     tel_df = self._session_telemetry(tel_df, driver)
-                    self._memo.set("telemetry_df", (driver, lap_num), tel_df)
-                    telemetry_map[(str(driver), int(lap_num))] = tel_df
-                    materialized_frames.append((driver, lap_num, tel_df))
+                self._memo.set("telemetry_df", (driver, lap_num), tel_df)
+                telemetry_map[(str(driver), int(lap_num))] = tel_df
+                materialized_frames.append((driver, lap_num, tel_df))
         return materialized_frames
+
+    def _grouped_lap_frames(self, tels: list[tuple[str, int, Any]]) -> dict[int, Any]:
+        """This session's frames of a wave's laps, by position in ``tels`` (Paros P1, P2).
+
+        Laps of one driver with the same channels are built from joined arrays
+        (:func:`_grouped_telemetry_frames`, :func:`_polars_joined_telemetry_frames`),
+        each equal to ``_session_telemetry(_create_telemetry_df(...))``. A lap
+        that is absent from the answer is built alone by the caller.
+        """
+        if len(tels) < 2:
+            return {}
+        if self.lib == "polars":
+            return {
+                position: self._session_telemetry(frame, tels[position][0])
+                for position, frame in _polars_joined_telemetry_frames(
+                    tels, self._lap_clock
+                ).items()
+            }
+        entries = [
+            (driver, lap_num, payload, self._lap_clock(driver, lap_num))
+            for driver, lap_num, payload in tels
+        ]
+        frames = _grouped_telemetry_frames(entries, self._telemetry_frame_class())
+        for position, frame in frames.items():
+            # What _session_telemetry sets; the clock columns are in the frame.
+            object.__setattr__(frame, "session", self)
+            object.__setattr__(frame, "driver", tels[position][0])
+        return frames
 
     def _schedule_frame_materialization(
         self, materialized_frames: list[tuple[str, int, DataFrame]]
@@ -8397,6 +8562,7 @@ class Session:
             return
         frames_to_write = list(materialized_frames)
         year, gp, session_name, lib = self.year, self.gp, self.session, self.lib
+        lap_rows = _fastest_lap_rows_to_keep(self, frames_to_write)
 
         def _write_frames() -> None:
             # Serialized: a load served partly from the payload tier and
@@ -8408,6 +8574,8 @@ class Session:
                     get_cache().set_telemetry_frames_batch(
                         year, gp, session_name, frames_to_write, lib=lib
                     )
+                    if lap_rows:
+                        get_cache().keep_lap_rows(year, gp, session_name, lap_rows)
                 except (AttributeError, RuntimeError, TypeError, ValueError) as e:
                     logger.debug("Telemetry frame materialization skipped: %s", e)
 
@@ -8701,6 +8869,18 @@ _CANONICAL_SESSION_NAMES = {
 }
 
 
+def _session_folder(year: int, session_name: str) -> str:
+    """URL-encoded folder of a session in the data repositories.
+
+    It is the session name, except for the three sprints of 2021: their name is
+    "Sprint" (fastf1's correction), their folder "Sprint Qualifying", the name
+    Formula 1 used that season. 2022 has ``Sprint`` folders.
+    """
+    if year == 2021 and session_name == "Sprint":
+        session_name = "Sprint Qualifying"
+    return _encode_url_component(session_name)
+
+
 def _normalize_session_name(session: str, year: int | None = None) -> str:
     """Canonical session name for an abbreviation or a full name in any case/spacing.
 
@@ -8983,7 +9163,7 @@ def _preconnect_cdn(
     ):
         return None
     gp = _encode_url_component(gp_name)
-    session = _encode_url_component(session_name)
+    session = _session_folder(year, session_name)
     cache_probe: bool | None = None
     if _resolve_enable_cache(enable_cache, log_warnings=False):
         try:
@@ -9009,26 +9189,29 @@ def _preconnect_cdn(
         if sources:
             timeout = max(1, config.get("timeout", 10))
             wait_limit = None
+            hooks = None
             if year < F1_API_FIRST_YEAR:
                 # Corinth C2: no timing files exist before F1_API_FIRST_YEAR;
                 # the session reads the round's Stats files, all at once here.
                 urls = _ergast_first_wave_urls(year, gp_name, session_name)
                 wait_limit = float(timeout)
             else:
-                paths = _FIRST_WAVE_PATHS
-                if bool(config.get("session_bundle", False)):
-                    # Corinth C10: the session's bundle carries both first-wave
-                    # files (and the rest of its small files) in one request.
-                    from .core_utils.session_bundle import BUNDLE_FILE
+                # Corinth C10, Paros P7: the session's bundle instead of the
+                # two files where it is announced; the season's index of the
+                # new formats beside them while it is not known.
+                from . import published_formats
 
-                    paths = (BUNDLE_FILE,)
-                urls = [sources[0].format_url(year, gp, session, path) for path in paths]
+                urls, hooks = published_formats.first_wave_urls(
+                    year, gp, session, sources[0], _FIRST_WAVE_PATHS
+                )
             if not urls:
                 pass
             elif bool(config.get("cdn_first_wave", True)):
                 from . import first_wave
 
-                if wait_limit is None:
+                if hooks:
+                    first_wave.start(urls, timeout=timeout, hooks=hooks)
+                elif wait_limit is None:
                     first_wave.start(urls, timeout=timeout)
                 else:
                     first_wave.start(urls, timeout=timeout, wait_limit=wait_limit)

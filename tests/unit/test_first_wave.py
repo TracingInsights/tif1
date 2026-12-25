@@ -434,8 +434,11 @@ def test_binary_requests_ride_the_bridge_and_its_404_is_final(server, monkeypatc
         first_wave.fetch_status(url.replace("drivers.json", "VER/tel.v1.11.bin"), timeout=5)[0]
         == 404
     )
-    assert warm_ups.called.wait(2)
-    assert len(warm_ups.calls) == 1  # the second bridged request started the warm-up
+    # Paros P4: files do not count toward the niquests warm-up (the JSON
+    # requests of a wave still do: test_telemetry_wave_starts_on_the_stdlib_while_niquests_warms).
+    time.sleep(0.05)
+    assert warm_ups.calls == []
+    assert first_wave._bridged == 0
 
 
 def test_no_bridge_without_a_wave(monkeypatch, warm_ups):

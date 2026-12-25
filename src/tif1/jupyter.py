@@ -7,9 +7,10 @@ import sys
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Union, cast
 
-import pandas as pd
+from .core_utils.lazy_import import is_pandas_frame
 
 if TYPE_CHECKING:
+    import pandas as pd
     import polars as pl
 
 logger = logging.getLogger(__name__)
@@ -191,8 +192,8 @@ def display_lap_info(lap) -> str:
 
 def display_dataframe_summary(df: Union["pd.DataFrame", "pl.DataFrame"]) -> str:
     """Generate summary display for DataFrame."""
-    if isinstance(df, pd.DataFrame):
-        df_pd = df
+    if is_pandas_frame(df):  # a polars notebook never imports pandas for its cards
+        df_pd = cast("pd.DataFrame", df)
         rows, cols = df_pd.shape
         memory = df_pd.memory_usage(deep=True).sum() / 1024 / 1024
     else:
@@ -208,9 +209,22 @@ def display_dataframe_summary(df: Union["pd.DataFrame", "pl.DataFrame"]) -> str:
     return html
 
 
-#: Set once :func:`enable_jupyter_display` attached the cards; ``tif1.models_polars``
-#: reads it when it is imported later (see :func:`register_polars_display`).
+#: Set once :func:`enable_jupyter_display` attached the cards; ``tif1.models`` and
+#: ``tif1.models_polars`` read it when they are imported later (see
+#: :func:`register_pandas_display` and :func:`register_polars_display`).
 _display_enabled = False
+
+
+def register_pandas_display(module: Any) -> None:
+    """Attach the driver and lap cards to the pandas ``Driver`` and ``Lap`` of ``module``.
+
+    ``module`` is ``tif1.models`` or ``tif1.core`` (which re-exports both classes).
+    Called by :func:`enable_jupyter_display` when ``tif1.models`` is already imported,
+    else by that module at import time, so enabling the display in a polars notebook
+    never imports pandas.
+    """
+    module.Driver._repr_html_ = lambda self: display_driver_info(self)
+    module.Lap._repr_html_ = lambda self: display_lap_info(self)
 
 
 def register_polars_display(module: Any) -> None:
@@ -233,13 +247,13 @@ def enable_jupyter_display():
         return
 
     try:
-        from tif1.core import Driver, Lap, Session
+        from tif1.core import Session
 
         # Add _repr_html_ methods
         Session._repr_html_ = lambda self: display_session_info(self)  # type: ignore[ty:unresolved-attribute]
-        Driver._repr_html_ = lambda self: display_driver_info(self)  # type: ignore[ty:unresolved-attribute]
-        Lap._repr_html_ = lambda self: display_lap_info(self)  # type: ignore[ty:unresolved-attribute]
         _display_enabled = True
+        if "tif1.models" in sys.modules:  # else tif1.models registers itself on import
+            register_pandas_display(importlib.import_module("tif1.core"))
         polars_models = sys.modules.get("tif1.models_polars")
         if polars_models is not None:
             register_polars_display(polars_models)

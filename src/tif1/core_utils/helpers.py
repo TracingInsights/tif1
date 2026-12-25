@@ -542,6 +542,177 @@ def _polars_typed_telemetry_frame(
     return pl.DataFrame([series[name] for name in ordered_telemetry_columns(list(series))])
 
 
+def _polars_joined_signature(tel_data: Any) -> tuple[tuple[tuple[str, Any], ...], int] | None:
+    """A natively decoded lap as ``(((payload key, dtype), ...), rows)``, or None.
+
+    ``dtype`` is None for a dictionary channel. None for everything
+    :func:`_polars_joined_telemetry_frames` leaves to the per-lap builder:
+    list channels, arrays that are not flat numbers, ragged and empty laps.
+    """
+    if type(tel_data) is not dict:
+        return None
+    channels: list[tuple[str, Any]] = []
+    rows = -1
+    ndarray = np.ndarray
+    for key, values in tel_data.items():
+        kind = type(values)
+        if kind is ndarray:
+            dtype = values.dtype
+            if values.ndim != 1 or dtype.kind not in "biuf":
+                return None
+        elif kind is DictionaryChannel:
+            dtype = None
+        elif isinstance(values, _telemetry_channel_types()):
+            return None
+        else:
+            continue  # a scalar (``dataKey``): no channel
+        if rows < 0:
+            rows = len(values)
+        elif len(values) != rows:
+            return None
+        channels.append((key, dtype))
+    return (tuple(channels), rows) if rows > 0 else None
+
+
+def _polars_joined_driver_ahead(name: str, channels: list[DictionaryChannel]) -> Any:
+    """The laps' dictionary channels as one ``String`` Series (one eager gather).
+
+    Each lap's categories are followed by a null slot, and a negative code
+    counts from the end of its own lap's table, as the per-lap lookup of
+    :func:`_polars_strings_from_codes` reads it.
+    """
+    lookup: list[str | None] = []
+    rows: list[Any] = []
+    for channel in channels:
+        codes, categories = _without_null_categories(channel)
+        size = len(categories) + 1
+        if len(codes) and not -size <= int(codes.min()) <= int(codes.max()) < size:
+            raise IndexError("dictionary code outside its categories")
+        rows.append(np.where(codes < 0, codes + (len(lookup) + size), codes + len(lookup)))
+        lookup.extend(categories)
+        lookup.append(None)
+    return pl.Series(name, lookup, dtype=pl.String)[np.concatenate(rows)]
+
+
+def _polars_joined_frame(
+    driver: str,
+    channels: tuple[tuple[str, Any], ...],
+    laps: list[tuple[int, dict[str, Any], int, tuple[int, int]]],
+) -> Any:
+    """One frame of a driver's ``laps`` (``(lap, payload, rows, clock)``), or None.
+
+    ``channels`` is the ``(payload key, dtype)`` signature the laps share.
+    Column by column what :func:`_polars_typed_telemetry_frame` builds for
+    each lap, from the laps' arrays joined: every lap has the same channels
+    with the same dtypes, so each column is typed as each lap's would be.
+    None where that builder returns None for a lap (the per-lap path decides).
+
+    polars wraps a numpy array without copying it: a lap's own frame shares
+    its payload's arrays, the joined frame holds joined copies (~110 MB more
+    numpy memory for a race while the payloads are memoized).
+    """
+    names = [TELEMETRY_RENAME_MAP.get(key, key) for key, _dtype in channels]
+    if "Time" not in names or len(set(names)) != len(names):
+        return None
+    lengths = [rows for _lap, _payload, rows, _clock in laps]
+    n = sum(lengths)
+    series: dict[str, Any] = {}
+    time_ns: Any = None
+    for name, (key, dtype) in zip(names, channels, strict=True):
+        parts = [payload[key] for _lap, payload, _rows, _clock in laps]
+        if dtype is None:
+            if name != _DRIVER_AHEAD_CHANNEL:
+                return None
+            series[name] = _polars_joined_driver_ahead(name, parts)
+            continue
+        values = np.concatenate(parts)
+        if name == "Time":
+            seconds = values.astype("float64", copy=False)
+            if not np.isfinite(seconds).all():
+                return None
+            time_ns = np.round(seconds * 1_000_000_000).astype("int64")
+            series[name] = pl.Series(name, time_ns.view("m8[ns]"))
+            continue
+        column = _polars_typed_channel(name, values)
+        if column is None:
+            return None
+        series[name] = column
+    for name in ("Speed", "nGear", "X", "Y", "Z"):
+        if name not in series:
+            dtype = pl.Int64 if name == "nGear" else pl.Float64
+            series[name] = pl.Series(name, [None] * n, dtype=dtype)
+    series["Driver"] = pl.Series("Driver", [driver] * n, dtype=pl.String)
+    series["LapNumber"] = pl.Series(
+        "LapNumber", np.repeat(np.array([lap[0] for lap in laps], dtype="int64"), lengths)
+    )
+    for name, value in (("Source", TELEMETRY_SOURCE_VALUE), ("Status", TELEMETRY_STATUS_VALUE)):
+        if name not in series:
+            series[name] = _polars_constant_categorical(name, value, n)
+    starts = np.repeat(np.array([lap[3][0] for lap in laps], dtype="int64"), lengths)
+    series["SessionTime"] = pl.Series("SessionTime", (time_ns + starts).view("m8[ns]"))
+    dates = np.repeat(np.array([lap[3][1] for lap in laps], dtype="int64"), lengths)
+    date_ns = time_ns + dates
+    unknown = dates == _NS_MIN
+    if unknown.any():  # the int64 minimum is null in polars, as that lap's null column
+        date_ns[unknown] = _NS_MIN
+    series["Date"] = pl.Series("Date", date_ns.view("M8[ns]"))
+    return pl.DataFrame([series[name] for name in ordered_telemetry_columns(list(series))])
+
+
+def _polars_joined_telemetry_frames(entries: Any, clock_of: Any) -> dict[int, Any]:
+    """Polars lap frames cut from one frame per driver: ``{position in entries: frame}``.
+
+    Paros P2: a wave brings a driver's laps together (ten per columnar file),
+    and one frame per lap costs ~25 ``Series`` built from Python each. The
+    laps of a driver that share their channels and dtypes are joined, typed
+    once, and each lap is a slice of that frame without a copy, as the laps
+    read from a stored driver row are. Values, dtypes, nulls and column order
+    are those of :func:`_polars_typed_telemetry_frame` with the lap's clock.
+
+    Args:
+        entries: ``(driver, lap, payload)`` per lap.
+        clock_of: ``Session._lap_clock``.
+
+    Returns:
+        The frames it built. A lap that is absent goes through
+        :func:`_create_telemetry_df`: list payloads, a lap without a clock,
+        a lap alone in its group, anything the typed builder does not take.
+        Empty while numpy is not imported (no payload holds arrays then).
+    """
+    if len(entries) < 2 or sys.modules.get("numpy") is None or not _ensure_polars_available():
+        return {}
+    groups: dict[Any, list[tuple[int, int, dict[str, Any], int, tuple[int, int]]]] = {}
+    for position, (driver, lap_num, tel_data) in enumerate(entries):
+        if type(driver) is not str or type(lap_num) is not int:
+            continue
+        signature = _polars_joined_signature(tel_data)
+        if signature is None:
+            continue
+        clock = clock_of(driver, lap_num)
+        if clock is None:
+            continue
+        group = groups.get((driver, signature[0]))
+        if group is None:
+            group = groups[driver, signature[0]] = []
+        group.append((position, lap_num, tel_data, signature[1], clock))
+    frames: dict[int, Any] = {}
+    for (driver, channels), group in groups.items():
+        if len(group) < 2:
+            continue
+        try:
+            joined = _polars_joined_frame(driver, channels, [lap[1:] for lap in group])
+        except Exception as e:  # the per-lap builder decides, with its own messages
+            logger.debug("Joined telemetry frame of %s skipped: %s", driver, e)
+            continue
+        if joined is None:
+            continue
+        offset = 0
+        for position, _lap, _payload, rows, _clock in group:
+            frames[position] = joined.slice(offset, rows)
+            offset += rows
+    return frames
+
+
 #: ``_polars_list_telemetry_frame``/``_polars_list_channel``: not a clean list
 #: case, the numpy builder decides (and imports numpy).
 _UNHANDLED: Any = object()
@@ -951,6 +1122,258 @@ def _typed_channel_from_array(name: str, values: np.ndarray) -> Any | None:
     return None
 
 
+# -- a wave's laps from joined arrays (Paros P1) --------------------------------
+#
+# A wave hands over a driver's laps as natively decoded payloads (a ``tel.v3``
+# file, the lap JSON, the payload tier). ``_typed_telemetry_frame`` builds one
+# frame per lap from ~40 Python-level calls (five ``numpy.full``, three
+# ``vstack``, one pyarrow take, ...). Laps of one driver with the same
+# channels and dtypes are joined instead: one array per block for the whole
+# group, and each lap's frame is a slice of them, built by the frame tier's
+# ``_LapBuilder`` (the frames a warm read returns: disjoint slices, so an edit
+# of one lap reaches no other lap, and no array is shared with the payloads).
+# Blocks, placements, dtypes and values are those ``_typed_telemetry_frame``
+# gives lap by lap; a lap this does not take is left to it.
+
+_GROUPED_INT_CHANNELS = frozenset({"Brake", "nGear", "DRS"})
+_GROUPED_OBJECT_COLUMNS = ("Source", "Status", "Driver")
+_GROUPED_EXTENSION_COLUMNS = ("nGear", "DRS", "LapNumber")
+
+
+def _grouped_lap_layout(tel: Any, channel_types: tuple[type, ...]) -> tuple[Any, ...] | None:
+    """``(names, kinds, rows, channels)`` of a payload the grouped builder takes, else None.
+
+    Only what the native decoders return for a regular lap: float64 ``Time``,
+    int64 or float64 numeric channels, int64 ``Brake``/``nGear``/``DRS`` and a
+    dictionary ``DriverAhead`` (kind ``s`` with a driver, ``o`` when every
+    category is a null token: pandas infers an object column of None then),
+    all at one length.
+    """
+    if not isinstance(tel, dict):
+        return None
+    names: list[str] = []
+    kinds: list[str] = []
+    channels: list[Any] = []
+    rows = -1
+    ndarray = channel_types[1] if len(channel_types) == 3 else None
+    for key, values in tel.items():
+        cls = type(values)
+        if cls is ndarray:
+            dtype = values.dtype
+            kind = dtype.kind
+            name = TELEMETRY_RENAME_MAP.get(key, key)
+            if values.ndim != 1 or dtype.itemsize != 8 or not dtype.isnative:
+                return None
+            if kind == "f":
+                if name != "Time" and name not in _NUMERIC_TELEMETRY_CHANNELS:
+                    return None
+            elif kind == "i":
+                if name not in _GROUPED_INT_CHANNELS and name not in _NUMERIC_TELEMETRY_CHANNELS:
+                    return None
+            else:
+                return None
+        elif cls is DictionaryChannel:
+            name = TELEMETRY_RENAME_MAP.get(key, key)
+            if name != _DRIVER_AHEAD_CHANNEL:
+                return None
+            kind = "o" if _NULL_LIKE_TOKEN_PROBE.issuperset(values.categories) else "s"
+        elif isinstance(values, channel_types):
+            return None  # a list (or a subclass): the lap-by-lap builder infers it
+        else:
+            continue  # scalars such as dataKey are no columns
+        if len(values) != rows:
+            if rows >= 0:
+                return None
+            rows = len(values)
+        names.append(name)
+        kinds.append(kind)
+        channels.append(values)
+    if rows <= 0:
+        return None
+    return tuple(names), "".join(kinds), rows, channels
+
+
+def _grouped_driver_ahead(channels: list[DictionaryChannel]) -> Any:
+    """The ``str`` column of the laps' ``DriverAhead`` channels, back to back."""
+    labels: dict[str, int] = {}
+    pieces: list[np.ndarray] = []
+    for channel in channels:
+        categories = channel.categories
+        remap = np.full(len(categories) + 1, -1, dtype=np.int32)  # last slot: code -1
+        for i, category in enumerate(categories):
+            if category not in _NULL_LIKE_TOKEN_PROBE:
+                remap[i] = labels.setdefault(category, len(labels))
+        pieces.append(remap[channel.codes])
+    return _pb._str_array(list(labels), np.concatenate(pieces))
+
+
+def _grouped_frames(
+    driver: str,
+    names: tuple[str, ...],
+    kinds: str,
+    laps: list[tuple[Any, ...]],
+    frame_class: Any,
+) -> list[tuple[int, pd.DataFrame]] | None:
+    """One frame per lap of a group, as ``(position, frame)``; None when the group is not taken.
+
+    ``laps`` holds ``(position, lap number, rows, channels, clock)`` per lap,
+    the channels in the order of ``names``.
+    """
+    from . import frame_codec  # pandas sessions only: it imports pandas
+
+    if "Time" not in names or len(set(names)) != len(names):
+        return None
+    kind_of = dict(zip(names, kinds, strict=True))
+    column_of = {name: column for column, name in enumerate(names)}
+    lengths = [lap[2] for lap in laps]
+    total = sum(lengths)
+    sizes = np.array(lengths, dtype="int64")
+
+    def joined(name: str) -> list[Any]:
+        column = column_of[name]
+        return [lap[3][column] for lap in laps]
+
+    seconds = np.concatenate(joined("Time"))
+    if not _td_cast_is_safe(seconds):
+        return None  # pandas casts such a lap itself
+    time_ns = _seconds_to_td64ns(seconds).view("i8")
+    known = time_ns != _NS_MIN
+    starts = np.repeat(np.array([lap[4][0] for lap in laps], dtype="int64"), sizes)
+    dates = np.repeat(np.array([lap[4][1] for lap in laps], dtype="int64"), sizes)
+
+    ordered = ordered_telemetry_columns(
+        [*names, "Source", "Status", "Driver", "LapNumber", "SessionTime", "Date"]
+    )
+    # The blocks of ``_direct_frame_from_columns``: numpy columns of one dtype
+    # share a block, in the order of each dtype's first column; extension
+    # arrays follow, one block each.
+    numpy_groups: dict[str, list[tuple[int, str]]] = {}
+    extension: list[tuple[int, str]] = []
+    for position, name in enumerate(ordered):
+        if name in _GROUPED_EXTENSION_COLUMNS:
+            extension.append((position, name))
+            continue
+        if name == "Date":
+            dtype = "M8[ns]"
+        elif name in ("SessionTime", "Time"):
+            dtype = "m8[ns]"
+        elif name in _GROUPED_OBJECT_COLUMNS:
+            dtype = "O"
+        elif name == "Brake":
+            dtype = "?"
+        elif name == _DRIVER_AHEAD_CHANNEL:
+            if kind_of[name] == "s":
+                extension.append((position, name))
+                continue
+            dtype = "O"
+        else:
+            dtype = "f8" if kind_of[name] == "f" else "i8"
+        numpy_groups.setdefault(dtype, []).append((position, name))
+
+    placement_for = _pb._placement_for
+    parts: list[tuple[Any, ...]] = []
+    for dtype, members in numpy_groups.items():
+        if dtype == "O":
+            block = np.empty((len(members), total), dtype=object)  # None: nobody ahead
+            constants = {
+                "Source": TELEMETRY_SOURCE_VALUE,
+                "Status": TELEMETRY_STATUS_VALUE,
+                "Driver": driver,
+            }
+            for row, (_position, name) in enumerate(members):
+                if name in constants:
+                    block[row, :] = constants[name]
+        elif dtype == "?":
+            block = np.concatenate(joined("Brake")).astype(bool).reshape(1, total)
+        elif dtype == "M8[ns]":
+            block = (
+                np.where(known & (dates != _NS_MIN), time_ns + dates, _NS_MIN)
+                .view("M8[ns]")
+                .reshape(1, total)
+            )
+        elif dtype == "m8[ns]":
+            clock = np.empty((len(members), total), dtype="i8")
+            for row, (_position, name) in enumerate(members):
+                clock[row] = (
+                    time_ns if name == "Time" else np.where(known, time_ns + starts, _NS_MIN)
+                )
+            block = clock.view("m8[ns]")
+        else:
+            block = np.empty((len(members), total), dtype=dtype)
+            for row, (_position, name) in enumerate(members):
+                np.concatenate(joined(name), out=block[row])
+        positions = members[0][0] if len(members) == 1 else tuple(p for p, _ in members)
+        parts.append(("np", placement_for(positions), block))
+    for position, name in extension:
+        if name == "LapNumber":
+            parts.append(("Int64c", placement_for(position), [lap[1] for lap in laps]))
+        elif name == _DRIVER_AHEAD_CHANNEL:
+            ahead = _grouped_driver_ahead(joined(name))
+            parts.append(("str", placement_for(position), ahead, None, None))
+        else:
+            # A mask per column: an edit of one column must not reach the other.
+            data = np.concatenate(joined(name))
+            parts.append(("Int64", placement_for(position), data, np.zeros(total, dtype=bool)))
+
+    build = frame_codec._LapBuilder(parts, ordered, lengths, total, frame_class).build
+    frames: list[tuple[int, pd.DataFrame]] = []
+    start = 0
+    for lap, rows in zip(laps, lengths, strict=True):
+        frames.append((lap[0], build(start, start + rows)))
+        start += rows
+    return frames
+
+
+def _grouped_telemetry_frames(
+    entries: list[tuple[str, int, Any, tuple[int, int] | None]],
+    frame_class: Any = None,
+) -> dict[int, pd.DataFrame]:
+    """pandas frames of a wave's laps, built per driver from joined arrays.
+
+    Args:
+        entries: ``(driver, lap number, tel payload, clock)`` per lap, the
+            clock as in :func:`_create_telemetry_df`.
+        frame_class: The DataFrame subclass to build (``Telemetry``); its
+            ``_metadata`` attributes start as None.
+
+    Returns:
+        ``{position in entries: frame}``, each frame equal to
+        ``_create_telemetry_df(tel, driver, lap, "pandas", clock)`` (as
+        ``frame_class``). A lap that is not taken (lists, an unknown channel,
+        no clock, a group of one, a lap pandas must cast itself) is absent:
+        the caller builds it alone.
+    """
+    frames: dict[int, pd.DataFrame] = {}
+    if len(entries) < 2:
+        return frames
+    from . import frame_codec  # pandas sessions only: it imports pandas
+
+    if not frame_codec._fast_lap_frames():
+        return frames
+    channel_types = _telemetry_channel_types()
+    groups: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+    for position, (driver, lap_num, tel, clock) in enumerate(entries):
+        if clock is None or type(lap_num) is not int or type(driver) is not str:
+            continue
+        layout = _grouped_lap_layout(tel, channel_types)
+        if layout is not None:
+            names, kinds, rows, channels = layout
+            groups.setdefault((driver, names, kinds), []).append(
+                (position, lap_num, rows, channels, clock)
+            )
+    for (driver, names, kinds), laps in groups.items():
+        if len(laps) < 2:
+            continue
+        try:
+            built = _grouped_frames(driver, names, kinds, laps, frame_class)
+        except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as e:
+            logger.debug("Grouped telemetry build of %s skipped: %s", driver, e)
+            continue
+        if built is not None:
+            frames.update(built)
+    return frames
+
+
 def _apply_telemetry_dtypes(telemetry_df: DataFrame) -> DataFrame:
     """Apply the canonical telemetry dtype conversions in a single pass.
 
@@ -1010,10 +1433,12 @@ def _apply_telemetry_dtypes(telemetry_df: DataFrame) -> DataFrame:
         if col not in telemetry_df.columns:
             telemetry_df[col] = pd.NA
     n_rows = len(telemetry_df)
-    if "Source" not in telemetry_df.columns:
-        telemetry_df["Source"] = np.full(n_rows, TELEMETRY_SOURCE_VALUE, dtype=object)
-    if "Status" not in telemetry_df.columns:
-        telemetry_df["Status"] = np.full(n_rows, TELEMETRY_STATUS_VALUE, dtype=object)
+    # A Series: pandas 3 infers ``str`` when an object array is assigned.
+    for name, value in (("Source", TELEMETRY_SOURCE_VALUE), ("Status", TELEMETRY_STATUS_VALUE)):
+        if name not in telemetry_df.columns:
+            telemetry_df[name] = pd.Series(
+                np.full(n_rows, value, dtype=object), index=telemetry_df.index, dtype=object
+            )
     ordered = ordered_telemetry_columns(list(telemetry_df.columns))
     if ordered != list(telemetry_df.columns):
         telemetry_df = telemetry_df[ordered]
@@ -2198,6 +2623,45 @@ def _telemetry_frame_from_merged(merged: dict) -> pd.DataFrame:
     if not merged:
         return pd.DataFrame()
     return cast("pd.DataFrame", _apply_telemetry_dtypes(pd.DataFrame(merged, copy=False)))
+
+
+def _driver_ahead_as_joined_laps(
+    frame: pd.DataFrame, entries: list[tuple[str, int, dict]]
+) -> pd.DataFrame:
+    """``frame`` with the ``DriverAhead`` dtype that joining the laps' own frames gives.
+
+    A lap with nobody ahead has an object column of None, any other lap a
+    ``str`` column, and pandas joins the two as objects (NaN for a ``str``
+    null). The laps read from the frame tier are joined that way, so the frame
+    built from the payloads in ``entries`` must be too.
+    """
+    if _DRIVER_AHEAD_CHANNEL not in frame.columns:
+        return frame
+    column = frame[_DRIVER_AHEAD_CHANNEL]
+    if column.dtype == object:
+        return frame
+    alone: set[tuple[str, int]] = set()
+    for driver, lap_num, payload in entries:
+        for key, values in payload.items():
+            if TELEMETRY_RENAME_MAP.get(key, key) != _DRIVER_AHEAD_CHANNEL:
+                continue
+            if isinstance(values, DictionaryChannel):
+                nobody = bool((_without_null_categories(values)[0] < 0).all())
+            elif isinstance(values, list):
+                nobody = all(value is None for value in _without_null_tokens(values))
+            else:
+                continue
+            if nobody:
+                alone.add((driver, int(lap_num)))
+    if not alone:
+        return frame
+    values = np.array(column.astype(object), dtype=object)
+    drivers = frame[COL_DRIVER].to_numpy(dtype=object)
+    laps = frame[COL_LAP_NUMBER].to_numpy(dtype="int64")
+    for driver, lap_num in alone:
+        values[(laps == lap_num) & (drivers == driver)] = None
+    frame[_DRIVER_AHEAD_CHANNEL] = pd.Series(values, index=frame.index, dtype=object)
+    return frame
 
 
 #: Names that moved to :mod:`tif1.core_utils.pandas_blocks` (imported on first read).

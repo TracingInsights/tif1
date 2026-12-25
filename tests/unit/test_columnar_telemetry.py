@@ -282,8 +282,8 @@ def test_numpy_decoder_equals_the_native_kernels(monkeypatch):
 
 
 _NATIVE_FILE = pytest.mark.skipif(
-    json_utils.NATIVE_TEL_DECODE_FILE is None,
-    reason="the installed tif1-native has no tel_decode_file",
+    json_utils.NATIVE_TEL_DECODE_FILE is None or json_utils.NATIVE_TEL_AHEAD is None,
+    reason="the installed tif1-native has no tel.v3 tel_decode_file",
 )
 
 
@@ -475,7 +475,7 @@ def test_the_whole_file_decoder_rejects_a_malformed_body(body, reason):
 
 def test_native_kernels_compute_the_numpy_predictions(monkeypatch):
     if json_utils.NATIVE_TEL_SPLINE is None:
-        pytest.skip("the installed tif1-native has no tel.v2 kernels")
+        pytest.skip("the installed tif1-native has no tel.v3 kernels")
     laps = [_merged_lap(seed, 300) for seed in range(20, 26)]
     cat = {key: np.concatenate([lap[key] for lap in laps]) for key in laps[0] if key != "dataKey"}
     rows = ct._Rows([lap["time"].size for lap in laps] + [0, 1])
@@ -581,10 +581,10 @@ def test_frames_from_the_file_equal_the_frames_from_the_json():
 
 def test_driver_files_hold_ten_laps_each():
     assert [ct.chunk_first_lap(lap) for lap in (1, 10, 11, 20, 21, 57)] == [1, 1, 11, 11, 21, 51]
-    assert ct.driver_file_path("VER", 11) == "VER/tel.v2.11.bin"
+    assert ct.driver_file_path("VER", 11) == "VER/tel.v3.11.bin"
     files = ct.encode_driver_files({lap: {"t": np.arange(3.0) + lap} for lap in range(1, 24)})
-    assert list(files) == ["tel.v2.1.bin", "tel.v2.11.bin", "tel.v2.21.bin"]
-    assert sorted(ct.decode_driver_file(files["tel.v2.21.bin"])) == [21, 22, 23]
+    assert list(files) == ["tel.v3.1.bin", "tel.v3.11.bin", "tel.v3.21.bin"]
+    assert sorted(ct.decode_driver_file(files["tel.v3.21.bin"])) == [21, 22, 23]
 
 
 def test_files_decode_concurrently_in_threads():
@@ -607,9 +607,9 @@ def test_files_decode_concurrently_in_threads():
         lambda blob: blob[:12],
         lambda blob: blob[:-5],
         lambda blob: blob[:8] + (1).to_bytes(8, "little") + blob[16:],
-        lambda blob: blob[:7] + b"\x01" + blob[8:],
+        lambda blob: blob[:7] + b"\x02" + blob[8:],
     ],
-    ids=["magic", "truncated-head", "truncated-frame", "size", "version-1"],
+    ids=["magic", "truncated-head", "truncated-frame", "size", "version-2"],
 )
 def test_bad_files_raise_a_format_error(mangle):
     blob = ct.encode_driver_file({1: _lap(1)})
@@ -661,7 +661,7 @@ class _Stub:
             return _Response(200, body)
 
         monkeypatch.setattr(async_fetch, "_get_resolved", get_resolved)
-        # the reader needs tif1-native's tel.v2 kernels; the numpy twins decode
+        # the reader needs tif1-native's tel.v3 kernels; the numpy twins decode
         # the same laps here
         monkeypatch.setattr(json_utils, "native_columnar_decoder_available", lambda: True)
         monkeypatch.setitem(get_config()._config, "offline_mode", False)
@@ -709,8 +709,8 @@ def test_a_wave_takes_its_laps_from_the_driver_files(monkeypatch):
         _same_payload(_payload(driver, lap), result)
     assert stub.json_urls == []
     assert sorted(url.rsplit("/", 1)[1] for url in stub.file_urls) == [
-        "tel.v2.1.bin",
-        "tel.v2.11.bin",
+        "tel.v3.1.bin",
+        "tel.v3.11.bin",
     ]
 
 
@@ -779,7 +779,7 @@ def test_a_missing_file_is_remembered_in_the_missing_tier(monkeypatch):
     monkeypatch.setattr(async_fetch, "get_cache", _Cache)
     stub.fetch([("VER", 1), ("VER", 2)], use_cache=True)
     assert missing == {
-        f"{YEAR}/{GP}/{SESSION}/VER/tel.v2.1.bin",
+        f"{YEAR}/{GP}/{SESSION}/VER/tel.v3.1.bin",
         f"{YEAR}/{GP}/{SESSION}/{async_fetch.COLUMNAR_SESSION_MARKER}",
     }
     async_fetch.reset_driver_files()  # a new process: only the persisted verdicts
@@ -789,7 +789,7 @@ def test_a_missing_file_is_remembered_in_the_missing_tier(monkeypatch):
 
 @pytest.mark.parametrize("entry", [b"not a file", RuntimeError, TimeoutError])
 def test_an_unusable_file_falls_back_to_the_json(monkeypatch, entry):
-    stub = _Stub(monkeypatch, files={f"{GP}/{SESSION}/VER/tel.v2.1.bin": entry})
+    stub = _Stub(monkeypatch, files={f"{GP}/{SESSION}/VER/tel.v3.1.bin": entry})
     results = stub.fetch([("VER", 1), ("VER", 2)])
     for lap, result in zip((1, 2), results, strict=True):
         _same_payload(_payload("VER", lap), result)

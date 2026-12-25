@@ -40,6 +40,7 @@ import threading
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
+from . import published_formats
 from .core_utils.runtime import IS_EMSCRIPTEN, THREADS_AVAILABLE
 from .core_utils.session_bundle import (
     BUNDLE_FILE,
@@ -85,12 +86,14 @@ def enabled() -> bool:
     """Whether member requests ask for the session bundle (``session_bundle``).
 
     Off in the browser (no thread pool to share the download) and offline.
+    With the option at None (the default), only for a session whose bundle
+    the season's index announces (:func:`start`, Paros P7).
     """
     from .config import get_config
 
     config = get_config()
     return (
-        bool(config.get("session_bundle", False))
+        published_formats.switch(config, "session_bundle") is not False
         and THREADS_AVAILABLE
         and not IS_EMSCRIPTEN
         and not bool(config.get("offline_mode", False))
@@ -106,7 +109,8 @@ def start(year: int, gp: str, session: str, *, write_cache: bool = True) -> Futu
     """The download of the session's bundle: the running or finished one, else a new one.
 
     ``write_cache`` (of the request that starts it) lets the decoded bundle
-    fill the payload tier. None when bundles are off.
+    fill the payload tier. None when bundles are off, and for a session
+    whose bundle is not announced (``session_bundle`` None).
     """
     if not enabled():
         return None
@@ -115,6 +119,13 @@ def start(year: int, gp: str, session: str, *, write_cache: bool = True) -> Futu
         future = _bundles.get(key)
         if future is not None:
             return future
+        from .config import get_config
+
+        automatic = published_formats.switch(get_config(), "session_bundle") is None
+        if automatic and not published_formats.announced(
+            year, gp, session, published_formats.SESSION_BUNDLE
+        ):
+            return None
         from .async_fetch import _get_executor
 
         future = _get_executor().submit(_load, year, gp, session, write_cache)
@@ -132,7 +143,7 @@ def member(year: int, gp: str, session: str, path: str, *, write_cache: bool = T
         or None when the per-file request must answer (bundles off, no
         usable bundle, or a member the bundle does not carry).
     """
-    if not is_member(path):
+    if not is_member(path) or _own_body_waits(year, gp, session, path):
         return None
     future = start(year, gp, session, write_cache=write_cache)
     if future is None:
@@ -149,7 +160,7 @@ async def member_async(
     year: int, gp: str, session: str, path: str, *, write_cache: bool = True
 ) -> Any:
     """:func:`member` for an event loop (awaits the shared download)."""
-    if not is_member(path):
+    if not is_member(path) or _own_body_waits(year, gp, session, path):
         return None
     future = start(year, gp, session, write_cache=write_cache)
     if future is None:
@@ -162,6 +173,23 @@ async def member_async(
         logger.debug("Session bundle of %s/%s/%s failed: %s", year, gp, session, e)
         return None
     return _member_of(bundle, path)
+
+
+def _own_body_waits(year: int, gp: str, session: str, path: str) -> bool:
+    """Whether the first wave fetched ``path`` by itself (Paros P7).
+
+    A session whose bundle was not known when the wave began gets today's two
+    files there; they are taken as they are, not from the bundle that the
+    index's answer started after them.
+    """
+    from . import first_wave
+
+    if not first_wave._slots:
+        return False
+    from .cdn import get_cdn_manager
+
+    sources = get_cdn_manager().get_sources()
+    return bool(sources) and first_wave.pending(sources[0].format_url(year, gp, session, path))
 
 
 def wait(year: int, gp: str, session: str, timeout: float | None = None) -> None:
@@ -254,6 +282,10 @@ def _load(year: int, gp: str, session: str, write_cache: bool) -> SessionBundle 
             logger.warning("Session bundle %s unreadable, using the files: %s", url, e)
             return None
         _register(year, gp, session, bundle, cache if write_cache else None)
+        # Paros P7: a season loop fetches the next round's bundle ahead.
+        from .session_lookahead import note_fetch
+
+        note_fetch(year, gp, session, BUNDLE_FILE)
         return bundle
     return None
 

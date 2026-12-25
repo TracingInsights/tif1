@@ -31,6 +31,14 @@ parses to the same object. Rebuild a session's bundle whenever one of its
 members changes upstream (the reader trusts ``absent`` and ages the Stats
 entries from ``built_at``).
 
+``--skip-unchanged`` leaves a bundle alone when it already holds exactly the
+entries and the absent names of its inputs, so a run over many sessions that
+was stopped goes on where it stopped. Use it for past seasons only: a bundle
+of the current season needs a new ``built_at`` on every build, because the
+reader lets its Stats entries expire from that time. Every bundle is written
+under a temporary name and renamed, so a stop never leaves half a file. One
+line is printed per session.
+
 Usage (from the repo root)::
 
     PYTHONPATH=src python tools/data/encode_session_bundle.py --year 2025 \\
@@ -56,6 +64,7 @@ from tif1.core_utils.session_bundle import (
     BUNDLE_FILE,
     SESSION_MEMBERS,
     STATS_PREFIX,
+    SessionBundleError,
     decode_bundle,
     encode_bundle,
 )
@@ -173,7 +182,20 @@ def verify(blob: bytes, entries: dict[str, bytes], absent: list[str]) -> None:
         assert json_loads(bundle.entries[name]) == json_loads(body), f"{name}: parse differs"
 
 
-def main() -> int:
+def unchanged(target: Path, entries: dict[str, bytes], absent: list[str]) -> bool:
+    """True when ``target`` is a bundle of exactly ``entries`` and ``absent``."""
+    try:
+        bundle = decode_bundle(target.read_bytes())
+    except (OSError, SessionBundleError):
+        return False
+    return (
+        list(bundle.entries) == list(entries)
+        and bundle.absent == frozenset(absent)
+        and all(bundle.entries[name] == body for name, body in entries.items())
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--year", type=int, help="season of --session-dir/--repo-dir")
     parser.add_argument("--session-dir", action="append", default=[], type=Path)
@@ -184,7 +206,8 @@ def main() -> int:
     parser.add_argument("--level", type=int, default=19)
     parser.add_argument("--built-at", type=float, default=None, help="epoch seconds (now)")
     parser.add_argument("--verify", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--skip-unchanged", action="store_true", help="keep equal bundles")
+    args = parser.parse_args(argv)
     built_at = time.time() if args.built_at is None else args.built_at
 
     jobs: list[tuple[Path, dict[str, bytes], list[str]]] = []
@@ -201,28 +224,39 @@ def main() -> int:
         parser.error("--session-dir/--repo-dir need --year")
     for folder in folders:
         entries, absent = from_session_dir(args.year, folder, args.stats_dir)
-        out = folder if args.out_dir is None else args.out_dir / folder.parent.name / folder.name
+        out = folder
+        if args.out_dir is not None:  # as documented, and so that two seasons never share a folder
+            out = args.out_dir / str(args.year) / folder.parent.name / folder.name
         jobs.append((out, entries, absent))
     if not jobs:
         parser.error("nothing to encode")
 
-    total_in = total_out = 0
+    total_in = total_out = skipped = 0
     for folder, entries, absent in jobs:
+        target = folder / BUNDLE_FILE
+        if args.skip_unchanged and unchanged(target, entries, absent):
+            skipped += 1
+            print(f"{folder.as_posix()}: {len(entries)} entries, unchanged, skipped", flush=True)
+            continue
         blob = encode_bundle(entries, absent=absent, built_at=built_at, level=args.level)
         if args.verify:
             verify(blob, entries, absent)
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / BUNDLE_FILE).write_bytes(blob)
+        partial = target.with_name(BUNDLE_FILE + ".tmp")
+        partial.write_bytes(blob)
+        partial.replace(target)
         per_file = sum(len(gzip.compress(body, 6)) for body in entries.values())
         total_in += per_file
         total_out += len(blob)
         print(
             f"{folder.as_posix()}: {len(entries)} entries, {len(absent)} absent, "
             f"{len(blob) / 1e3:.1f} KB (files gzip-6: {per_file / 1e3:.1f} KB)"
-            + (", verified" if args.verify else "")
+            + (", verified" if args.verify else ""),
+            flush=True,
         )
     print(
-        f"{len(jobs)} bundles, {total_out / 1e3:.1f} KB (files gzip-6: {total_in / 1e3:.1f} KB)",
+        f"{len(jobs) - skipped} bundles, {total_out / 1e3:.1f} KB "
+        f"(files gzip-6: {total_in / 1e3:.1f} KB)" + (f", {skipped} unchanged" if skipped else ""),
         file=sys.stderr,
     )
     return 0

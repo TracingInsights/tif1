@@ -1,7 +1,8 @@
 # Session bundles (`session.v1.bin`)
 
 Status: format v1 (Corinth C10), reader in tif1 behind `session_bundle`
-(default `False`, `TIF1_SESSION_BUNDLE`); the data repositories do not publish
+(default `None`: only sessions that are announced, see "Announcing the files";
+`TIF1_SESSION_BUNDLE`); the data repositories do not publish
 the files yet. Codec: `src/tif1/core_utils/session_bundle.py`; reader:
 `src/tif1/session_bundle.py`; encoder for the publishing pipeline:
 `tools/data/encode_session_bundle.py`.
@@ -89,9 +90,23 @@ A reader ignores names it does not know. A member's bytes are the file's bytes
 as the CDN serves them after content decoding: byte-identical, so every parser
 downstream is unchanged (`--verify` checks it).
 
+## Announcing the files
+
+Readers do not guess. With `session_bundle` and `telemetry_columnar` at `None`
+(the default) they ask for `session.v1.bin` and `tel.v3.{first}.bin` only when
+
+- the season is in `published_formats.COMPLETE_SEASONS` (a season whose every
+  session has the format; named in a tif1 release), or
+- the season is 2026 or later and its index `{year}/formats.v1.json` lists the
+  format for the session.
+
+The index is JSON: `{"format": 1, "built_at": ..., "sessions": {"{gp}/{session}":
+["session.v1", "tel.v3"]}}`. `tools/data/build_formats_index.py` writes it.
+Publish the files first and the index after them, or in the same push.
+
 ## Reader contract (tif1)
 
-- On (`session_bundle=True`, threads available, not offline, not Pyodide), the
+- On (`session_bundle=True`, or `None` and the session is announced; threads available, not offline, not Pyodide), the
   first fetch of any per-year member of a session downloads the bundle once
   per process (a future shared by the async fan-out, the sync loader and the
   Ergast thread); a cold `get_session` asks for it in the stdlib first wave

@@ -120,9 +120,18 @@ _client_lock = threading.Lock()
 #: Set once the wave's thread has built its client or given up on it (the
 #: lookahead's fetches of :func:`prefetch` wait on it).
 _client_settled = threading.Event()
+#: URL -> hook of its answer ``(status, body)``, run once on the thread that
+#: fetched it (Paros P7: the index of the new file formats).
+_hooks: dict[str, Callable[[int | None, bytes | None], None]] = {}
 
 
-def start(urls: list[str], *, timeout: float, wait_limit: float | None = None) -> None:
+def start(
+    urls: list[str],
+    *,
+    timeout: float,
+    wait_limit: float | None = None,
+    hooks: dict[str, Callable[[int | None, bytes | None], None]] | None = None,
+) -> None:
     """Fetch ``urls`` over the standard library in daemon threads.
 
     One thread builds the TLS context (the ``ssl``/``http.client`` imports and
@@ -138,13 +147,18 @@ def start(urls: list[str], *, timeout: float, wait_limit: float | None = None) -
             C2) waits up to the request timeout: its Stats files come from
             cold jsDelivr edges (up to ~2 s each) and nothing else would fetch
             them sooner.
+        hooks: URL -> callable given the URL's ``(status, body)`` on the
+            thread that fetched it (``(None, None)`` for a failed request).
+            Such a URL is not part of the niquests warm-up.
     """
     global _warm_urls, _warm_timeout
     deadline = time.monotonic() + (WAIT_LIMIT if wait_limit is None else wait_limit)
     slots = [(url, _Slot(deadline)) for url in urls]
     if not slots:
         return
-    _warm_urls, _warm_timeout = list(urls), timeout
+    if hooks:
+        _hooks.update(hooks)
+    _warm_urls, _warm_timeout = [url for url in urls if url not in _hooks], timeout
     with _slots_lock:
         _slots.update(slots)
     threading.Thread(
@@ -297,6 +311,24 @@ def bridge_open() -> bool:
     return True
 
 
+def files_open() -> bool:
+    """Whether a columnar telemetry file should go over the stdlib connections (Paros P4).
+
+    True until niquests is warm (no session yet, or its warm-up still
+    connecting), with the wave's client or one built on demand
+    (:func:`ensure_client`: a session whose files were cached starts no wave).
+    Unlike :func:`bridge_open` it counts nothing: a wave of files never starts
+    the niquests warm-up, so a cold script that reads its telemetry from the
+    files never imports niquests. False with ``cdn_first_wave`` off, a proxy
+    or no ``wassima``. The first call may build the client (bounded CPU, once).
+    """
+    from . import http_session
+
+    if http_session._shared_session is not None and not http_session.warm_connections_pending():
+        return False
+    return _client is not None or ensure_client()
+
+
 def _run_niquests_warmup(urls: list[str], timeout: float) -> None:
     from . import http_session
 
@@ -315,6 +347,7 @@ def reset() -> None:
     _warm_started = False
     _warm_urls = []
     _bridged = 0
+    _hooks.clear()
     _client_settled.clear()
     with _slots_lock:
         _slots.clear()
@@ -341,7 +374,9 @@ def _run_wave(slots: list[tuple[str, _Slot]], timeout: float) -> None:
         from . import http_session
 
         try:
-            http_session.warm_connections([url for url, _slot in slots], timeout=timeout)
+            http_session.warm_connections(
+                [url for url, _slot in slots if _hooks.pop(url, None) is None], timeout=timeout
+            )
         except Exception as e:  # best effort, never surfaces
             logger.debug("CDN pre-connect skipped: %s", e)
         return
@@ -443,6 +478,12 @@ def _fetch_into(client: _StdlibClient, url: str, slot: _Slot, timeout: float) ->
         logger.debug("First-wave fetch of %s failed: %s", url, e)
     finally:
         slot.done.set()
+    hook = _hooks.pop(url, None) if _hooks else None
+    if hook is not None:
+        try:
+            hook(slot.status, slot.body)
+        except Exception as e:  # never surfaces
+            logger.debug("First-wave hook of %s failed: %s", url, e)
 
 
 class _StdlibClient:
@@ -584,7 +625,9 @@ def fetch_status(url: str, *, timeout: float) -> tuple[int | None, bytes | None]
 
     The columnar telemetry files (Gortyn G3) use it so that a session without
     files learns it from the 404 over the stdlib connections, without waiting
-    for niquests.
+    for niquests. Their downloads run in a pool of their own
+    (``async_fetch._get_file_executor``), whose size bounds the connections
+    they open here (Paros P4).
     """
     client = _single_request_client()
     if client is None:
@@ -606,6 +649,7 @@ def _after_fork_in_child() -> None:
     _slots_lock = threading.Lock()
     _client_lock = threading.Lock()
     _slots.clear()
+    _hooks.clear()
     _warm_started = False
     _client_settled = threading.Event()  # the old one's lock may be held too
     _client_settled.set()

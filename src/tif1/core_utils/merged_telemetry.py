@@ -156,8 +156,7 @@ def merged_pandas_telemetry(
         np.zeros(n_rows, dtype=bool),
     )
     for name, value in (("Source", TELEMETRY_SOURCE_VALUE), ("Status", TELEMETRY_STATUS_VALUE)):
-        # pandas' inferred string column, as the generic route's assignment gives.
-        columns[name] = pd.Series([value]).array.take(np.zeros(n_rows, dtype=np.intp))
+        columns[name] = np.full(n_rows, value, dtype=object)
     clock = _session_clock(columns["Time"].view("i8"), clocks, lengths)
     if clock is not None:
         columns["Date"] = clock[0].view("M8[ns]")

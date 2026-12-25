@@ -98,7 +98,7 @@ NATIVE_TELEMETRY_DECODER_AVAILABLE = _native_decode_telemetry is not None
 #: the tests of the extension use it since Nemea NM1.
 NATIVE_LZ4_DECOMPRESS_INTO: Any = getattr(_native_module, "lz4_frame_decompress_into", None)
 #: ``tif1_native.tel_integ`` / ``tel_accx`` / ``tel_lateral`` / ``tel_spline`` /
-#: ``tel_interp`` / ``tel_apply`` (Naxos N7: the ``tel.v2`` columnar file
+#: ``tel_interp`` / ``tel_apply`` (Naxos N7: the ``tel.v3`` columnar file
 #: predictions and residuals, GIL released), or None each when the installed
 #: build predates them; the codec then runs its numpy twins.
 NATIVE_TEL_INTEG: Any = getattr(_native_module, "tel_integ", None)
@@ -107,15 +107,19 @@ NATIVE_TEL_LATERAL: Any = getattr(_native_module, "tel_lateral", None)
 NATIVE_TEL_SPLINE: Any = getattr(_native_module, "tel_spline", None)
 NATIVE_TEL_INTERP: Any = getattr(_native_module, "tel_interp", None)
 NATIVE_TEL_APPLY: Any = getattr(_native_module, "tel_apply", None)
+#: ``tif1_native.tel_ahead`` (Paros P11, tif1-native >= 0.4.0: the ``ahead``
+#: chain of ``tel.v3``, GIL released), or None. A build without it predates
+#: ``tel.v3`` (its ``tel_decode_file`` reads ``tel.v2`` only).
+NATIVE_TEL_AHEAD: Any = getattr(_native_module, "tel_ahead", None)
 #: ``tif1_native.tel_decode_file(body, dict_factory) -> {lap: tel}`` (Corinth C8:
-#: a whole ``tel.v2`` file body decoded in one call, GIL released except for
+#: a whole ``tel.v3`` file body decoded in one call, GIL released except for
 #: the result objects), or None when the installed build predates it; the
 #: codec then decodes column by column around the kernels above.
 NATIVE_TEL_DECODE_FILE: Any = getattr(_native_module, "tel_decode_file", None)
 
 
 def native_columnar_decoder_available() -> bool:
-    """Whether every ``tel.v2`` kernel is native (read at call time).
+    """Whether every ``tel.v3`` kernel is native (read at call time).
 
     The numpy twins decode the same bits ~6x slower per file (25 vs 4.1 ms
     for a ten-lap race file), so the reader asks for the columnar files only
@@ -128,6 +132,7 @@ def native_columnar_decoder_available() -> bool:
         NATIVE_TEL_SPLINE,
         NATIVE_TEL_INTERP,
         NATIVE_TEL_APPLY,
+        NATIVE_TEL_AHEAD,
     )
     return None not in kernels
 

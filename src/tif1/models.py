@@ -17,6 +17,7 @@ import importlib
 import logging
 import math
 import re
+import sys
 from collections.abc import Generator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, cast, runtime_checkable
 
@@ -38,6 +39,7 @@ from .core_utils.helpers import (
     _create_empty_df,
     _create_lap_df,
     _create_telemetry_df,
+    _driver_ahead_as_joined_laps,
     _filter_valid_laptimes,
     _get_lap_column,
     _is_empty_df,
@@ -1537,7 +1539,9 @@ class Laps(pd.DataFrame):
             return _empty_telemetry(session)
         try:
             merged = _merge_telemetry_payloads(entries)
-            tel = Telemetry(_telemetry_frame_from_merged(merged))
+            tel = Telemetry(
+                _driver_ahead_as_joined_laps(_telemetry_frame_from_merged(merged), entries)
+            )
         except Exception:
             # Fall back to the legacy per-lap path on malformed payloads.
             return None
@@ -4103,3 +4107,11 @@ __all__ = [
     "Telemetry",
     "TelemetryProvider",
 ]
+
+# Notebook cards for Driver/Lap when the display was enabled before this module was
+# imported (a polars notebook that loads a pandas session later). tif1.jupyter is
+# only looked up, never imported.
+_jupyter = sys.modules.get("tif1.jupyter")
+if _jupyter is not None and getattr(_jupyter, "_display_enabled", False):
+    _jupyter.register_pandas_display(sys.modules[__name__])
+del _jupyter

@@ -209,7 +209,9 @@ def _start(record: _Record, previous: _Record, enable_cache: bool) -> bool | Non
         if probe:
             return probe  # a cached round: its successor is likely cached too
     own: list[str] = []
-    if previous.classification is not None:
+    if previous.classification is not None and not _bundle_used(
+        record.year, record.gp, record.session
+    ):
         url = _stats_url(record.year, record.round, previous.classification)
         if url is not None and url not in record.slots:
             own.append(url)
@@ -253,12 +255,43 @@ def _next_round_urls(record: _Record, previous: _Record, cache: Any) -> list[str
     sources = get_cdn_manager().get_sources()
     if not sources:
         return []
-    urls = [sources[0].format_url(year, gp, session, path) for path in sorted(previous.paths)]
-    if previous.classification is not None:
+    paths = _bundle_or_members(year, gp, session, previous.paths)
+    urls = [sources[0].format_url(year, gp, session, path) for path in paths]
+    if previous.classification is not None and not any(p.startswith("session.v") for p in paths):
         stats = _stats_url(year, record.round + 1, previous.classification)
         if stats is not None:
             urls.append(stats)
     return urls
+
+
+def _bundle_or_members(year: int, gp: str, session: str, paths: set[str]) -> list[str]:
+    """The next round's files to fetch: its bundle in place of the members (Paros P7).
+
+    The bundle when the next round's is announced (or ``session_bundle`` is
+    True) and round ``r - 1`` fetched a member: else the next round's load
+    would take the members from their slots and download its bundle as well.
+    """
+    from .core_utils.session_bundle import BUNDLE_FILE, SESSION_MEMBERS
+
+    if not paths & {*SESSION_MEMBERS, BUNDLE_FILE}:
+        return sorted(paths)
+    if _bundle_used(year, gp, session):
+        return sorted((paths - set(SESSION_MEMBERS)) | {BUNDLE_FILE})
+    if BUNDLE_FILE in paths:  # the previous round's bundle stood for the first-wave files
+        paths = paths | {"drivers.json", "session_laptimes.json"}
+    return sorted(paths - {BUNDLE_FILE})
+
+
+def _bundle_used(year: int, gp: str, session: str) -> bool:
+    """Whether the session's small files come from its bundle (Paros P7)."""
+    from . import published_formats
+    from .config import get_config
+
+    mode = published_formats.switch(get_config(), "session_bundle")
+    return bool(mode) or (
+        mode is None
+        and published_formats.announced(year, gp, session, published_formats.SESSION_BUNDLE)
+    )
 
 
 def _session_started(year: int, event_name: str, number: int, backend: Any) -> bool:

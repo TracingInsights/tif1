@@ -1,4 +1,4 @@
-//! Predictions of the `tel.v2` columnar telemetry files (tif1's
+//! Predictions of the `tel.v3` columnar telemetry files (tif1's
 //! `core_utils/columnar_telemetry.py`).
 //!
 //! A predicted channel is stored as the distance in units in the last place
@@ -101,6 +101,34 @@ pub fn integ(values: &mut [f64], rows: &[i64], prev: &[i64], increments: &[f64],
         }
         let predicted = canonical(values[before as usize] + increments[k]);
         values[row as usize] = apply_residual(predicted, zigzag[k]);
+    }
+    Ok(())
+}
+
+/// `tel.v3` `ahead`: `DistanceToDriverAhead` at the car rows, `values[rows[k]]`
+/// = `((values[prev[k]] + distance[prev[k]]) + increments[k]) - distance[rows[k]]`
+/// moved by the residual, row after row (each row reads the decoded value of
+/// its previous car row), in place.
+pub fn ahead(
+    values: &mut [f64],
+    rows: &[i64],
+    prev: &[i64],
+    increments: &[f64],
+    distance: &[f64],
+    zigzag: &[u64],
+) -> Result<(), &'static str> {
+    let n = values.len();
+    if distance.len() != n || prev.len() != rows.len() || increments.len() != rows.len() || zigzag.len() != rows.len() {
+        return Err("ahead inputs differ in length");
+    }
+    for k in 0..rows.len() {
+        let (row, before) = (rows[k], prev[k]);
+        if row < 0 || before < 0 || row as usize >= n || before as usize >= n {
+            return Err("ahead row outside the column");
+        }
+        let (row, before) = (row as usize, before as usize);
+        let predicted = canonical(((values[before] + distance[before]) + increments[k]) - distance[row]);
+        values[row] = apply_residual(predicted, zigzag[k]);
     }
     Ok(())
 }

@@ -228,6 +228,10 @@ def isolate_cache_dir(request, tmp_path_factory, monkeypatch):
     # The Ergast classification merge reaches a CDN; the socket-blocked unit
     # suite keeps it off unless a test opts in (config.set("ergast_results", True)).
     monkeypatch.setitem(config._config, "ergast_results", False)
+    # Paros P7: by default the readers of the new file formats ask the season's
+    # index in the first wave; the unit suite keeps them off unless a test opts in.
+    monkeypatch.setitem(config._config, "session_bundle", False)
+    monkeypatch.setitem(config._config, "telemetry_columnar", False)
     monkeypatch.setattr(fastf1_compat.Cache, "_cache_dir", None)
     stale = cache_module._cache
     cache_module._cache = None
@@ -249,6 +253,7 @@ def reset_global_state():
     from tif1 import async_fetch as async_fetch_module
     from tif1 import browser as browser_module
     from tif1 import payload_loader as payload_loader_module
+    from tif1 import published_formats as published_formats_module
     from tif1 import session_lookahead as session_lookahead_module
     from tif1.cdn import get_cdn_manager
     from tif1.retry import reset_circuit_breaker
@@ -268,6 +273,7 @@ def reset_global_state():
         browser_module._reset_pyodide_transport()
         payload_loader_module._url_loader = None
         session_lookahead_module.reset()
+        published_formats_module.reset()
 
     # Reset before test
     _reset()
