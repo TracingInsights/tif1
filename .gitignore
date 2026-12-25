@@ -232,5 +232,5 @@ package.json
 .freebuff/
 .hoplite/
 
-# Delphi round: headless agent logs (session ids, costs)
-.agents/perf-delphi/logs/
+# Working notes, reports and skills: local only
+/.agents/
