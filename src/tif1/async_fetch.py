@@ -6,12 +6,13 @@ import os
 import random
 import sys
 import threading
+import weakref
 from contextvars import ContextVar
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from . import cache as _cache
-from . import first_wave, session_bundle
+from . import first_wave, published_formats, session_bundle
 from .core_utils import json_utils
 from .core_utils.constants import (
     COLUMNAR_FORMAT_VERSION,
@@ -129,6 +130,7 @@ def _import_process_executor():
 
 # Thread pool executor for async operations
 _executor = None
+_file_executor = None
 _executor_lock = threading.Lock()
 _json_parse_executor = None
 _json_parse_executor_lock = threading.Lock()
@@ -139,13 +141,14 @@ _async_session = None
 def _after_fork_in_child() -> None:
     """Forget the parent's pools and downloads: their threads are not in a forked child."""
     global _async_session, _cleanup_lock, _driver_files_lock, _executor, _executor_lock
-    global _json_parse_executor, _json_parse_executor_lock
-    _executor = _json_parse_executor = _async_session = None
+    global _file_executor, _json_parse_executor, _json_parse_executor_lock
+    _executor = _file_executor = _json_parse_executor = _async_session = None
     _executor_lock = threading.Lock()
     _json_parse_executor_lock = threading.Lock()
     _cleanup_lock = threading.Lock()
     _driver_files_lock = threading.Lock()
     _driver_files.clear()
+    _file_bodies.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -205,6 +208,36 @@ def _get_executor() -> Any:  # Returns ThreadPoolExecutor
                 except (OSError, RuntimeError):
                     pass
             raise NetworkError(url="executor_init", status_code=None) from e
+
+
+#: Threads of the file pool; None: ``telemetry_prefetch_max_concurrent_requests``.
+_FILE_POOL_WORKERS: int | None = None
+
+
+def _get_file_executor() -> Any:
+    """The pool that downloads and decodes the columnar telemetry files (Paros P4).
+
+    A pool of its own, with ``telemetry_prefetch_max_concurrent_requests``
+    threads: each thread holds at most one connection, so the setting bounds
+    the connections a wave of files opens, and the lap requests of the wave,
+    which read the cache through the fetch pool, no longer queue behind the
+    downloads.
+    """
+    global _file_executor
+    if _file_executor is not None:
+        return _file_executor
+    with _executor_lock:
+        if _file_executor is None:
+            from .config import get_config
+
+            workers = _FILE_POOL_WORKERS or get_config().get(
+                "telemetry_prefetch_max_concurrent_requests", 32
+            )
+            workers = max(1, int(workers))
+            _file_executor = _import_executor()(
+                max_workers=workers, thread_name_prefix="tif1-tel-file"
+            )
+        return _file_executor
 
 
 def _get_resolved(session_client: Any, url: str, timeout: Any) -> Any:
@@ -381,8 +414,11 @@ def _get_async_session():
 
 def close_executor() -> None:
     """Shutdown shared thread pool executor."""
-    global _executor
+    global _executor, _file_executor
     with _cleanup_lock:
+        file_executor, _file_executor = _file_executor, None
+        if file_executor is not None:
+            file_executor.shutdown(wait=True)
         if _executor is not None:
             _executor.shutdown(wait=True)
             _executor = None
@@ -399,7 +435,7 @@ def cleanup_resources() -> None:
     before acquiring the lock, preventing potential deadlocks from
     callbacks that might need the lock.
     """
-    global _async_session, _executor, _json_parse_executor
+    global _async_session, _executor, _file_executor, _json_parse_executor
 
     # Capture references outside the lock to avoid deadlock
     # if close() triggers callbacks that need the lock
@@ -410,9 +446,11 @@ def cleanup_resources() -> None:
     with _cleanup_lock:
         session_to_close = _async_session
         executor_to_shutdown = _executor
+        file_executor_to_shutdown = _file_executor
         json_executor_to_shutdown = _json_parse_executor
         _async_session = None
         _executor = None
+        _file_executor = None
         _json_parse_executor = None
 
     # Close resources outside the lock
@@ -431,9 +469,11 @@ def cleanup_resources() -> None:
         except (AttributeError, OSError, RuntimeError) as e:
             logger.warning(f"Error closing HTTP session: {e}")
 
-    if executor_to_shutdown is not None:
+    for pool in (file_executor_to_shutdown, executor_to_shutdown):
+        if pool is None:
+            continue
         try:
-            executor_to_shutdown.shutdown(wait=True)
+            pool.shutdown(wait=True)
             logger.debug("Thread pool executor shutdown")
         except (AttributeError, OSError, RuntimeError) as e:
             logger.warning(f"Error shutting down executor: {e}")
@@ -508,7 +548,6 @@ class _StreamedTelemetryWrites:
             self._cond.notify()
 
     def _drain(self) -> None:
-        set_telemetry = self._cache.set_telemetry
         while True:
             with self._cond:
                 if not self._pending and not self._closed:
@@ -517,11 +556,7 @@ class _StreamedTelemetryWrites:
                     self._running = False
                     return
                 batch, self._pending = self._pending, []
-            for year, gp, session, driver, lap, tel_payload in batch:
-                try:
-                    set_telemetry(year, gp, session, driver, lap, tel_payload)
-                except (RuntimeError, TypeError, ValueError) as e:
-                    logger.debug("Deferred telemetry cache write skipped: %s", e)
+            _write_telemetry_entries(self._cache, batch)
 
 
 _TelemetryWriteCollector = list[tuple[Any, ...]] | _StreamedTelemetryWrites
@@ -532,8 +567,7 @@ _deferred_telemetry_writes: ContextVar[_TelemetryWriteCollector | None] = Contex
 
 def _flush_telemetry_writes(cache: Any, entries: list[tuple[Any, ...]]) -> None:
     """Drain deferred telemetry writes in one executor job (serial)."""
-    set_telemetry = getattr(cache, "set_telemetry", None)
-    if not callable(set_telemetry):
+    if not callable(getattr(cache, "set_telemetry", None)):
         return
     # ~1400 serial dumps+compress+SQL iterations allocate heavily; suspending
     # GC for the scoped loop is the same mechanism as the frame-tier read
@@ -541,23 +575,32 @@ def _flush_telemetry_writes(cache: Any, entries: list[tuple[Any, ...]]) -> None:
     from .cache import _suspend_gc
 
     with _suspend_gc():
-        for year, gp, session, driver, lap, tel_payload in entries:
-            try:
+        _write_telemetry_entries(cache, entries)
+
+
+def _write_telemetry_entries(cache: Any, entries: list[tuple[Any, ...]]) -> None:
+    """Write deferred rows: a lap's payload, or a columnar file's body (``bytes``, Paros P3)."""
+    set_telemetry = cache.set_telemetry
+    for year, gp, session, driver, lap, tel_payload in entries:
+        try:
+            if type(tel_payload) is bytes:  # ``lap`` is the file's first lap
+                cache.set_telemetry_file(year, gp, session, driver, lap, tel_payload)
+            else:
                 set_telemetry(year, gp, session, driver, lap, tel_payload)
-            except (RuntimeError, TypeError, ValueError) as e:
-                logger.debug("Deferred telemetry cache write skipped: %s", e)
+        except (RuntimeError, TypeError, ValueError) as e:
+            logger.debug("Deferred telemetry cache write skipped: %s", e)
 
 
 # -- per-driver columnar telemetry files (Gortyn G3) ------------------------------
 #
 # A cold wave of a driver's laps asks for the driver's columnar files
-# (``{driver}/tel.v2.{first}.bin``, ten laps each,
+# (``{driver}/tel.v3.{first}.bin``, ten laps each,
 # :mod:`tif1.core_utils.columnar_telemetry`) once; every lap request of the
 # wave awaits the download of its file and takes its lap from it, or falls
 # back to its ``_tel.json`` when the file is missing, unreadable or lacks the
-# lap. Downloads run in the fetch thread pool, so lap requests of any event
-# loop (a batch's ``asyncio.run``, the lazy stream's thread) share them
-# through a ``concurrent.futures.Future``.
+# lap. Downloads run in a thread pool of their own (``_get_file_executor``,
+# Paros P4), so lap requests of any event loop (a batch's ``asyncio.run``,
+# the lazy stream's thread) share them through a ``concurrent.futures.Future``.
 
 _driver_files_lock = threading.Lock()
 # (year, gp, session, driver, first lap) -> Future of {lap: tel} (None: no usable file).
@@ -567,21 +610,38 @@ _driver_files: dict[tuple[Any, ...], Any] = {}
 _sessions_without_files: set[tuple[Any, ...]] = set()
 # Decoded files kept for their unread laps, oldest dropped first.
 _DRIVER_FILES_CAP = 256
+# Paros P3: the body of each decoded file until a lap of it is persisted, then
+# the cache it was queued to and that cache's telemetry epoch (a clear or a
+# telemetry invalidation since then: the file's later laps write their rows).
+# The cache stores the body, not the file's laps.
+_file_bodies: dict[tuple[Any, ...], Any] = {}
 # Missing-payload key of a session without columnar files (no such path is fetched).
 COLUMNAR_SESSION_MARKER = f"tel.v{COLUMNAR_FORMAT_VERSION}.session"
 
 
-def _columnar_enabled(config: Any, validate_payload: bool) -> bool:
-    """Whether telemetry waves ask for the per-driver files.
+def _columnar_enabled(
+    config: Any, validate_payload: bool, where: tuple[Any, ...] | None = None
+) -> bool:
+    """Whether telemetry waves ask for the per-driver files of the session ``where``.
 
     Off with ``telemetry_columnar=False``, when telemetry payloads are
     validated (the validator reads the JSON lists), in the browser (no
-    thread pool), offline, and without tif1-native's ``tel.v2`` kernels
-    (the numpy decoder is ~6x slower per file than the native one).
+    thread pool), offline, and without tif1-native's ``tel.v3`` kernels
+    (the numpy decoder is ~6x slower per file than the native one). With the
+    option at None (the default), only for a session ``(year, gp, session)``
+    whose files the season's index announces (Paros P7).
     """
+    mode = published_formats.switch(config, "telemetry_columnar")
+    if mode is None:
+        if where is None:
+            return False
+        year, gp, session = where
+        if not published_formats.announced(year, gp, session, published_formats.COLUMNAR_TELEMETRY):
+            return False
+    elif not mode:
+        return False
     return (
-        bool(config.get("telemetry_columnar", False))
-        and not (validate_payload and config.get("validate_telemetry", True))
+        not (validate_payload and config.get("validate_telemetry", True))
         and THREADS_AVAILABLE
         and not IS_EMSCRIPTEN
         and not bool(config.get("offline_mode", False))
@@ -610,6 +670,9 @@ def _load_driver_file(
     # The session-wide verdict: the repository publishes a session's files
     # together, so one 404 stands for all of them until the verdict expires.
     session_key = f"{year}/{gp}/{session}/{COLUMNAR_SESSION_MARKER}"
+    if (year, gp, session) in _sessions_without_files:
+        # Queued behind the probe that answered 404: no request for this one.
+        return None
     cache = get_cache() if use_cache else None
     if cache is not None and (
         cache.is_known_missing(session_key) or cache.is_known_missing(cache_key)
@@ -636,11 +699,62 @@ def _load_driver_file(
             logger.debug("Columnar telemetry file %s failed on %s: %s", path, source.name, e)
             continue
         try:
-            return decode_driver_file(blob)
+            laps = decode_driver_file(blob)
         except ColumnarFormatError as e:
             logger.warning("Columnar telemetry file %s unreadable, using the JSON laps: %s", url, e)
             return None
+        if laps and isinstance(blob, bytes | bytearray | memoryview):
+            _remember_file_body((year, gp, session, driver, first_lap), bytes(blob))
+        return laps
     return None
+
+
+def _remember_file_body(key: tuple[Any, ...], body: bytes) -> None:
+    """Keep a decoded file's body for the cache write of its first persisted lap."""
+    with _driver_files_lock:
+        _file_bodies.pop(key, None)
+        _file_bodies[key] = body
+        while len(_file_bodies) > _DRIVER_FILES_CAP:
+            del _file_bodies[next(iter(_file_bodies))]
+
+
+async def _persist_driver_file(
+    cache: Any, loop: Any, executor: Any, year: int, gp: str, session: str, path: str
+) -> bool:
+    """Store the columnar file of the lap at ``path`` instead of the lap; False: write the lap.
+
+    Paros P3: the file's body goes to the cache as downloaded, one row per
+    file (queued by the first lap of the file that is persisted), and the
+    payload tier's readers decode its laps from it. Writing each decoded lap
+    as JSON again cost ~0.6 s of a cold race wave and 68 MB. False when the
+    lap did not come from a file of this process or the cache has no file
+    tier: the lap's own row is written then.
+    """
+    ref = telemetry_ref_from_path(path)
+    if ref is None or not callable(getattr(cache, "set_telemetry_file", None)):
+        return False
+    key = (year, gp, session, ref[0], columnar_chunk_first_lap(ref[1]))
+    epoch = getattr(cache, "_telemetry_epoch", 0)
+    with _driver_files_lock:
+        body = _file_bodies.get(key)
+        if type(body) is not bytes:  # not from a file, or its body is queued
+            return body is not None and body[0]() is cache and body[1] == epoch
+        _file_bodies[key] = (weakref.ref(cache), epoch)
+    collector = _deferred_telemetry_writes.get()
+    if collector is not None:
+        collector.append((*key, body))
+    else:
+        await loop.run_in_executor(executor, cache.set_telemetry_file, *key, body)
+    return True
+
+
+def stored_file_bodies(year: int, gp: str, session: str) -> bool:
+    """Whether this process queued a columnar file body of the session for the cache (Paros P3)."""
+    with _driver_files_lock:
+        return any(
+            key[:3] == (year, gp, session) and type(body) is not bytes
+            for key, body in _file_bodies.items()
+        )
 
 
 def _driver_file_future(
@@ -657,7 +771,7 @@ def _driver_file_future(
         future = _driver_files.get(key)
         if future is not None or not start or (year, gp, session) in _sessions_without_files:
             return future
-        future = _get_executor().submit(
+        future = _get_file_executor().submit(
             _load_driver_file, year, gp, session, driver, first_lap, use_cache
         )
         _driver_files[key] = future
@@ -777,6 +891,7 @@ def reset_driver_files() -> None:
     """Forget the downloaded columnar files and the sessions known to have none (tests)."""
     with _driver_files_lock:
         _driver_files.clear()
+        _file_bodies.clear()
         _sessions_without_files.clear()
 
 
@@ -910,15 +1025,18 @@ async def fetch_json_async(
         if bundled is not None:
             return bundled
 
-    if path.endswith("_tel.json") and _columnar_enabled(config, validate_payload):
+    if path.endswith("_tel.json") and _columnar_enabled(
+        config, validate_payload, (year, gp, session)
+    ):
         columnar = await _columnar_lap(
             year, gp, session, path, start=driver_file, use_cache=use_cache
         )
         if columnar is not None:
             if write_cache and cache is not None:
-                await _persist_telemetry_payload(
-                    cache, loop, executor, year, gp, session, path, columnar["tel"]
-                )
+                if not await _persist_driver_file(cache, loop, executor, year, gp, session, path):
+                    await _persist_telemetry_payload(
+                        cache, loop, executor, year, gp, session, path, columnar["tel"]
+                    )
                 cache.discard_missing(cache_key)
             return columnar
 
@@ -1381,12 +1499,17 @@ def _start_wave_driver_files(
     """
     from .config import get_config
 
-    if not _columnar_enabled(get_config(), validate_payload):
-        return
+    config = get_config()
+    enabled: dict[tuple[int, str, str], bool] = {}  # a batch may span sessions
     started: set[tuple[Any, ...]] = set()
     for (year, gp, session, path), flag in zip(requests, wave_flags, strict=True):
         ref = telemetry_ref_from_path(path) if flag else None
         if ref is None:
+            continue
+        of = (year, gp, session)
+        if of not in enabled:
+            enabled[of] = _columnar_enabled(config, validate_payload, of)
+        if not enabled[of]:
             continue
         key = (year, gp, session, ref[0], columnar_chunk_first_lap(ref[1]))
         if key not in started:

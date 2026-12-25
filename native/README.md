@@ -39,6 +39,18 @@ in parallel. It mirrors the codec's `decode_driver_file` and raises
 column). `TIF1_C8_BODIES=dir cargo test --release -- --ignored --nocapture`
 prints its time per decoding phase over a directory of file bodies.
 
+0.4.0 reads `tel.v3` instead (`tel.v2` was never published): `tel_decode_file`
+takes the version 3 layout (buffer deltas, the `ahead` encoding of
+`DistanceToDriverAhead`, spline masks stored XOR another mask, and the pad
+rows of Paros P13: the header's `pads`, the position and car rows just
+outside each lap that the `x`/`y`/`z` and `distance` splines also run
+through), and `tel_ahead` is the `ahead` chain for the column-by-column
+decoder. tif1 counts a build without `tel_ahead` as no columnar decoder. A
+0.4.0 build made before the pad rows ignores `pads` and decodes such files
+to wrong values without an error: build it again from this tree (the
+column-by-column decoder needs no new kernel: it runs `tel_spline` on laps
+grown by their pad rows).
+
 `TIF1_DISABLE_NATIVE=1` makes tif1 ignore an installed extension.
 
 ## Build locally

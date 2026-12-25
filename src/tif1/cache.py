@@ -41,7 +41,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, unquote
 
-from .core_utils.constants import MAX_CACHE_SIZE
+from .core_utils.constants import COLUMNAR_CHUNK_LAPS, MAX_CACHE_SIZE, columnar_chunk_first_lap
 from .core_utils.gc_control import suspend_gc as _suspend_gc
 from .core_utils.json_utils import (
     NATIVE_TELEMETRY_DECODER_AVAILABLE,
@@ -819,6 +819,50 @@ def _decode_payload_rows(
                         (d, lap, raw, decode_telemetry_payload(raw)) for d, lap, raw, _ in chunk
                     ]
                 yield chunk
+        finally:
+            for future in futures:
+                future.cancel()
+
+
+# Paros P3: a cold wave that read ``tel.v3`` files stores each file's body as
+# downloaded (one row per file, ~90 KB) instead of its laps as JSON rows
+# (~60 KB each after zstd: 68 MB and ~0.6 s of a race's wave). The table is a
+# second source of the payload tier: a lap without a ``telemetry_cache`` row
+# is decoded from the file that holds it. Releases before this tier ignore
+# the table (their readers see a payload miss and fetch the lap).
+_TELEMETRY_FILES_TABLE = "telemetry_files"
+# Stored bodies decoded in threads from this many (the native decoder releases the GIL).
+_PARALLEL_FILE_MIN_ROWS = 4
+
+
+def _decode_telemetry_file(body: Any) -> dict[int, dict[str, Any]] | None:
+    """The laps of a stored columnar file body; None when the row is damaged (a cache miss)."""
+    from .core_utils.columnar_telemetry import decode_driver_file
+
+    try:
+        return decode_driver_file(body)
+    except (TypeError, ValueError) as e:  # ColumnarFormatError is a ValueError
+        logger.debug("Stored telemetry file unreadable: %s", e)
+        return None
+
+
+def _decode_file_rows(rows: list[tuple[Any, ...]]) -> Iterator[tuple[Any, Any, Any]]:
+    """Yield ``(driver, first_lap, laps)`` of stored file rows ``(driver, first_lap, body)``."""
+    workers = min(_PARALLEL_PAYLOAD_MAX_WORKERS, _usable_cpu_count(), len(rows))
+    if workers < 2 or len(rows) < _PARALLEL_FILE_MIN_ROWS or not THREADS_AVAILABLE:
+        for driver, first_lap, body in rows:
+            yield driver, first_lap, _decode_telemetry_file(body)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    # The decoder's first use imports numpy: on this thread, not in the workers.
+    importlib.import_module("tif1.core_utils.columnar_telemetry")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_decode_telemetry_file, row[2]) for row in rows]
+        try:
+            for (driver, first_lap, _), future in zip(rows, futures, strict=True):
+                yield driver, first_lap, future.result()
         finally:
             for future in futures:
                 future.cancel()
@@ -2220,6 +2264,9 @@ class Cache:
         self.conn = None
         self.read_only = False
         self._pending_writes = 0
+        # Paros P3: bumped when telemetry rows are dropped (``clear``,
+        # ``invalidate``): a columnar file queued before must be stored again.
+        self._telemetry_epoch = 0
         self._memory_cache_lock = threading.Lock()  # Lock for memory cache operations
         self._sqlite_lock = threading.Lock()  # Lock for SQLite operations
         # Delphi D9: read-only connections lent to the decompression workers
@@ -2401,6 +2448,19 @@ class Cache:
                     PRIMARY KEY (year, gp, session, driver, lap)
                 )
             """)
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {_TELEMETRY_FILES_TABLE} (
+                    year INTEGER,
+                    gp TEXT,
+                    session TEXT,
+                    driver TEXT,
+                    first_lap INTEGER,
+                    body BLOB,
+                    PRIMARY KEY (year, gp, session, driver, first_lap)
+                )
+                """
+            )
             conn.commit()
 
             # Only assign to self.conn after full success
@@ -2685,6 +2745,12 @@ class Cache:
             return False
         return True
 
+    def known_missing_keys(self, prefix: str) -> list[str]:
+        """The keys with a missing-verdict that start with ``prefix``."""
+        if self.conn is None:
+            return []
+        return [key for key in tuple(self._load_missing_payloads()) if key.startswith(prefix)]
+
     def record_missing(self, key: str) -> None:
         """Persist an everywhere-missing (all-CDN 4xx) verdict for ``key``."""
         if self.conn is None or self.read_only:
@@ -2774,6 +2840,8 @@ class Cache:
             for laps_table in _LAPS_FRAME_TABLES.values():
                 self.conn.execute(f"DELETE FROM {laps_table}")
             if scope == "telemetry":
+                self.conn.execute(f"DELETE FROM {_TELEMETRY_FILES_TABLE}")
+                self._telemetry_epoch += 1
                 # Frames are derived from telemetry payloads (both backends).
                 for frame_table in _ALL_FRAME_TABLES:
                     self.conn.execute(f"DELETE FROM {frame_table}")
@@ -2935,8 +3003,13 @@ class Cache:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self.set, key, data)
 
-    def _get_telemetry(self, year: int, gp: str, session: str, driver: str, lap: int) -> Any | None:
-        """Get cached telemetry data (thread-safe); core of ``get_telemetry``."""
+    def _get_telemetry(
+        self, year: int, gp: str, session: str, driver: str, lap: int, *, files: bool = True
+    ) -> Any | None:
+        """Get cached telemetry data (thread-safe); core of ``get_telemetry``.
+
+        ``files`` False leaves out the laps only a stored columnar file holds.
+        """
         if self.conn is None:
             return None
         try:
@@ -2974,10 +3047,86 @@ class Cache:
                 logger.debug("Telemetry cache hit: %s/%s/%s/%s/%s", year, gp, session, driver, lap)
                 return parsed
 
-            return None
+            return self._telemetry_from_file(year, gp, session, driver, lap) if files else None
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.warning("Telemetry cache read error: %s", e)
             return None
+
+    def get_telemetry_row(
+        self, year: int, gp: str, session: str, driver: str, lap: int
+    ) -> Any | None:
+        """:meth:`get_telemetry` from the lap's own payload row only (no columnar file decode).
+
+        Paros P3: decoding a stored ``tel.v3`` file imports numpy, which a
+        polars process reading one lap avoids (Elis E6).
+        """
+        return self._get_telemetry(year, gp, session, driver, lap, files=False)
+
+    def _telemetry_from_file(
+        self, year: int, gp: str, session: str, driver: str, lap: int
+    ) -> Any | None:
+        """A lap without a payload row, decoded from its stored columnar file (Paros P3).
+
+        The file's other laps go to the parsed tier: a script that reads one
+        lap of a driver often reads a neighbour next. A lap with a row of its
+        own is left out, so its row answers whatever is read first. None without the row,
+        when the row is damaged or when the file lacks the lap.
+        """
+        if self.conn is None:
+            return None
+        first_lap = columnar_chunk_first_lap(lap)
+        with self._sqlite_lock:
+            row = self.conn.execute(
+                f"SELECT body FROM {_TELEMETRY_FILES_TABLE} WHERE year = ? AND gp = ? "
+                "AND session = ? AND driver = ? AND first_lap = ?",
+                (year, gp, session, driver, first_lap),
+            ).fetchone()
+            own = (
+                self.conn.execute(
+                    "SELECT lap FROM telemetry_cache WHERE year = ? AND gp = ? AND session = ? "
+                    "AND driver = ? AND lap BETWEEN ? AND ?",
+                    (year, gp, session, driver, first_lap, first_lap + COLUMNAR_CHUNK_LAPS - 1),
+                ).fetchall()
+                if row
+                else ()
+            )
+        laps = _decode_telemetry_file(row[0]) if row else None
+        if not laps:
+            return None
+        with_row = {number for (number,) in own}
+        for number, tel in laps.items():
+            if number not in with_row:
+                self._parsed_telemetry_cache.set((year, gp, session, driver, number), tel)
+        logger.debug("Telemetry file hit: %s/%s/%s/%s/%s", year, gp, session, driver, lap)
+        return laps.get(lap) or None
+
+    def _iter_file_laps(
+        self, year: int, gp: str, session: str, driver_laps: list[tuple[str, int]]
+    ) -> Iterator[tuple[str, int, Any]]:
+        """Yield ``(driver, lap, parsed)`` of ``driver_laps`` from the stored columnar files."""
+        if self.conn is None:
+            return
+        wanted: dict[tuple[str, int], list[int]] = {}
+        for driver, lap in driver_laps:
+            wanted.setdefault((driver, columnar_chunk_first_lap(lap)), []).append(lap)
+        params: list[Any] = [year, gp, session]
+        for key in wanted:
+            params.extend(key)
+        placeholders = ", ".join(["(?, ?)"] * len(wanted))
+        with self._sqlite_lock:
+            rows = self.conn.execute(
+                f"SELECT driver, first_lap, body FROM {_TELEMETRY_FILES_TABLE} WHERE year = ? "
+                f"AND gp = ? AND session = ? AND (driver, first_lap) IN ({placeholders})",
+                params,
+            ).fetchall()
+        for driver, first_lap, laps in _decode_file_rows(rows) if rows else ():
+            if not laps:
+                continue
+            for lap in wanted[driver, first_lap]:
+                parsed = laps.get(lap)
+                if parsed:
+                    self._parsed_telemetry_cache.set((year, gp, session, driver, lap), parsed)
+                    yield driver, lap, parsed
 
     def get_telemetry(self, year: int, gp: str, session: str, driver: str, lap: int) -> Any | None:
         """Get cached telemetry data (thread-safe).
@@ -3068,6 +3217,13 @@ class Cache:
                     self._memory_telemetry_cache.set(key, decoded)
                     self._parsed_telemetry_cache.set(key, parsed)
                     yield driver_code, lap_num, parsed
+
+            # 3. Laps without a payload row: the stored columnar files (Paros P3).
+            if len(rows) < len(misses):
+                stored = {(row[0], row[1]) for row in rows}
+                yield from self._iter_file_laps(
+                    year, gp, session, [ref for ref in misses if ref not in stored]
+                )
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.warning("Telemetry batch cache read error: %s", e)
 
@@ -4213,6 +4369,70 @@ class Cache:
             None, self.set_telemetry, year, gp, session, driver, lap, data
         )
 
+    def set_telemetry_file(
+        self, year: int, gp: str, session: str, driver: str, first_lap: int, body: bytes
+    ) -> None:
+        """Store a columnar telemetry file as downloaded (thread-safe; Paros P3).
+
+        The row answers the payload tier's readers for every lap of the file
+        that has no row of its own (:meth:`get_telemetry`,
+        :meth:`iter_telemetry_batch`).
+
+        Args:
+            year: Season year
+            gp: Grand Prix identifier
+            session: Session type
+            driver: Driver code
+            first_lap: First lap number of the file (1, 11, 21, ...)
+            body: The file's bytes
+        """
+        if self.conn is None or self.read_only:
+            return
+        try:
+            with self._sqlite_lock:
+                self.conn.execute(
+                    f"INSERT OR REPLACE INTO {_TELEMETRY_FILES_TABLE} VALUES (?, ?, ?, ?, ?, ?)",
+                    (year, gp, session, driver, int(first_lap), bytes(body)),
+                )
+                self._pending_writes += 1
+                self._commit_if_needed()
+        except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
+            logger.debug("Telemetry file cache write skipped: %s", e)
+            self._abandon_failed_write()
+
+    def keep_lap_rows(
+        self, year: int, gp: str, session: str, driver_laps: Iterable[tuple[str, int]]
+    ) -> int:
+        """Write a payload row for each lap of ``driver_laps`` that only a stored file holds.
+
+        Paros P3: a polars process without numpy reads a lone lap from its
+        payload row with orjson (Elis E6); a stored ``tel.v3`` body needs
+        numpy to decode. The cold process keeps rows for the laps a script
+        reads alone, the drivers' fastest laps (~20 of a race's ~1,130).
+        Laps with a row of their own, or without a stored file, are skipped.
+        Returns the number of rows written.
+        """
+        if self.conn is None or self.read_only:
+            return 0
+        written = 0
+        try:
+            for driver, lap in driver_laps:
+                with self._sqlite_lock:
+                    has_row = self.conn.execute(
+                        "SELECT 1 FROM telemetry_cache WHERE year = ? AND gp = ? AND session = ? "
+                        "AND driver = ? AND lap = ?",
+                        (year, gp, session, driver, lap),
+                    ).fetchone()
+                if has_row is not None:
+                    continue
+                tel = self._telemetry_from_file(year, gp, session, driver, lap)
+                if tel:
+                    self._set_telemetry(year, gp, session, driver, lap, tel)
+                    written += 1
+        except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
+            logger.debug("Telemetry lap rows skipped: %s", e)
+        return written
+
     def has_session_data(self, year: int, gp: str, session: str) -> bool:
         """Return True when JSON or telemetry cache contains entries for a session.
 
@@ -4243,6 +4463,12 @@ class Cache:
                     "SELECT 1 FROM telemetry_cache WHERE year = ? AND gp = ? AND session = ? LIMIT 1",
                     (year, gp, session),
                 ).fetchone()
+                if telemetry_hit is None:
+                    telemetry_hit = self.conn.execute(
+                        f"SELECT 1 FROM {_TELEMETRY_FILES_TABLE} WHERE year = ? AND gp = ? "
+                        "AND session = ? LIMIT 1",
+                        (year, gp, session),
+                    ).fetchone()
                 return telemetry_hit is not None
         except (RuntimeError, TypeError, ValueError, sqlite3.Error) as e:
             logger.debug(
@@ -4282,6 +4508,8 @@ class Cache:
         with self._sqlite_lock:
             self.conn.execute("DELETE FROM cache")
             self.conn.execute("DELETE FROM telemetry_cache")
+            self.conn.execute(f"DELETE FROM {_TELEMETRY_FILES_TABLE}")
+            self._telemetry_epoch += 1
             for frame_table in _ALL_FRAME_TABLES:
                 self.conn.execute(f"DELETE FROM {frame_table}")
             for laps_table in _LAPS_FRAME_TABLES.values():

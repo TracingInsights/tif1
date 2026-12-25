@@ -262,13 +262,15 @@ def telemetry_ref_from_path(path: str) -> tuple[str, int] | None:
 
 # Gortyn G3: laps per columnar telemetry file. A driver's laps ``first ..
 # first + COLUMNAR_CHUNK_LAPS - 1`` (``first`` = 1, 11, 21...) share one
-# ``{driver}/tel.v2.{first}.bin`` (tif1.core_utils.columnar_telemetry), so a
+# ``{driver}/tel.v3.{first}.bin`` (tif1.core_utils.columnar_telemetry), so a
 # reader derives every path from the lap numbers alone (no manifest) and a
 # 57-lap wave is 6 parallel requests. Here, not in the codec module, so the
 # fetch layer resolves paths without importing numpy. Naxos N7: version 2
 # (predicted channels) replaces version 1, which was never published.
+# Paros P11: version 3 (``ahead``, buffer deltas, mask XOR) replaces version
+# 2, which was never published either.
 COLUMNAR_CHUNK_LAPS = 10
-COLUMNAR_FORMAT_VERSION = 2
+COLUMNAR_FORMAT_VERSION = 3
 
 
 def columnar_chunk_first_lap(lap: int) -> int:

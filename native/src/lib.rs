@@ -670,7 +670,7 @@ fn lz4_frame_decompress_into(
     result.map_err(|e| PyValueError::new_err(e.message()))
 }
 
-/// `tel.v2` `integ` column: ``values[rows[k]] = values[prev[k]] + increments[k]``
+/// `tel.v3` `integ` column: ``values[rows[k]] = values[prev[k]] + increments[k]``
 /// moved by the zigzag ULP distance ``zigzag[k]``, row after row, in place.
 /// The GIL is released. Raises ``ValueError`` for inconsistent inputs.
 #[pyfunction]
@@ -689,7 +689,29 @@ fn tel_integ<'py>(
         .map_err(PyValueError::new_err)
 }
 
-/// `tel.v2` residuals: ``predicted[k]`` moved by the zigzag ULP distance
+/// `tel.v3` `ahead` (``DistanceToDriverAhead`` at the car rows):
+/// ``values[rows[k]] = ((values[prev[k]] + distance[prev[k]]) + increments[k])
+/// - distance[rows[k]]`` moved by the zigzag ULP distance ``zigzag[k]``, row
+/// after row, in place. The GIL is released. Raises ``ValueError`` for
+/// inconsistent inputs.
+#[pyfunction]
+fn tel_ahead<'py>(
+    py: Python<'py>,
+    mut values: PyReadwriteArray1<'py, f64>,
+    rows: PyReadonlyArray1<'py, i64>,
+    prev: PyReadonlyArray1<'py, i64>,
+    increments: PyReadonlyArray1<'py, f64>,
+    distance: PyReadonlyArray1<'py, f64>,
+    zigzag: PyReadonlyArray1<'py, u64>,
+) -> PyResult<()> {
+    let values = values.as_slice_mut()?;
+    let (rows, prev) = (rows.as_slice()?, prev.as_slice()?);
+    let (increments, distance, zigzag) = (increments.as_slice()?, distance.as_slice()?, zigzag.as_slice()?);
+    py.detach(|| telcols::ahead(values, rows, prev, increments, distance, zigzag))
+        .map_err(PyValueError::new_err)
+}
+
+/// `tel.v3` residuals: ``predicted[k]`` moved by the zigzag ULP distance
 /// ``zigzag[k]``, in place. The GIL is released.
 #[pyfunction]
 fn tel_apply<'py>(
@@ -702,7 +724,7 @@ fn tel_apply<'py>(
         .map_err(PyValueError::new_err)
 }
 
-/// `tel.v2` `interp` column: ``values[rows[k]]`` = numpy.interp's formula
+/// `tel.v3` `interp` column: ``values[rows[k]]`` = numpy.interp's formula
 /// between the anchor rows ``j0[k]`` and ``j1[k]`` over ``dates``, moved by
 /// ``zigzag[k]`` ULPs, in place. The GIL is released.
 #[pyfunction]
@@ -722,7 +744,7 @@ fn tel_interp<'py>(
         .map_err(PyValueError::new_err)
 }
 
-/// `tel.v2` `accx` prediction: the longitudinal acceleration per lap
+/// `tel.v3` `accx` prediction: the longitudinal acceleration per lap
 /// (``lap_sizes``) from ``speed`` and ``time``. The GIL is released.
 #[pyfunction]
 fn tel_accx<'py>(
@@ -738,7 +760,7 @@ fn tel_accx<'py>(
     Ok(out.into_pyarray(py))
 }
 
-/// `tel.v2` `lat` prediction: the lateral (``other`` = y) or vertical
+/// `tel.v3` `lat` prediction: the lateral (``other`` = y) or vertical
 /// (``other`` = z) acceleration per lap. The GIL is released.
 #[pyfunction]
 fn tel_lateral<'py>(
@@ -757,7 +779,7 @@ fn tel_lateral<'py>(
     Ok(out.into_pyarray(py))
 }
 
-/// `tel.v2` `spline` prediction: per lap (``lap_sizes``), the quadratic
+/// `tel.v3` `spline` prediction: per lap (``lap_sizes``), the quadratic
 /// interpolating spline through the rows flagged in ``points`` (x =
 /// ``dates``, y = ``values``) evaluated at the ascending rows ``targets``.
 /// The GIL is released.
@@ -803,7 +825,7 @@ fn json_to_py(py: Python<'_>, value: &telfile::Json) -> PyResult<Py<PyAny>> {
     })
 }
 
-/// `tel.v2` driver file: the body of its zstd frame (``bytes`` or any
+/// `tel.v3` driver file: the body of its zstd frame (``bytes`` or any
 /// contiguous buffer) -> ``{lap: tel}``, every lap's mapping as the Python
 /// decoder builds it (int64/float64 arrays, ``DriverAhead`` as
 /// ``dict_factory(int32 codes, categories)``, the other values as Python
@@ -871,6 +893,7 @@ fn tif1_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tel_accx, m)?)?;
     m.add_function(wrap_pyfunction!(tel_lateral, m)?)?;
     m.add_function(wrap_pyfunction!(tel_spline, m)?)?;
+    m.add_function(wrap_pyfunction!(tel_ahead, m)?)?;
     m.add_function(wrap_pyfunction!(tel_decode_file, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

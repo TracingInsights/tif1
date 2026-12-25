@@ -75,7 +75,7 @@ def test_second_round_fetches_the_third_rounds_files(lookahead):
 
 def test_only_session_level_files_of_the_current_session_count(lookahead):
     calls, _discarded = lookahead
-    _visit("Australian Grand Prix", "drivers.json", "VER/1_tel.json", "VER/tel.v2.1.bin")
+    _visit("Australian Grand Prix", "drivers.json", "VER/1_tel.json", "VER/tel.v3.1.bin")
     session_lookahead.note_fetch(2025, BHR, RACE, "weather.json")  # another session
     session_lookahead.note_fetch(2025, AUS, "Qualifying", "rcm.json")
     _visit("Chinese Grand Prix")

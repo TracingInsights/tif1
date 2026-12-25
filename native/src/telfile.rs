@@ -1,4 +1,4 @@
-//! Whole-file decoder of the `tel.v2` columnar telemetry files (tif1's
+//! Whole-file decoder of the `tel.v3` columnar telemetry files (tif1's
 //! `core_utils/columnar_telemetry.py`, `decode_driver_file`).
 //!
 //! One call decodes the body of a driver file (the content of its zstd
@@ -418,11 +418,37 @@ fn gather<const W: usize>(planes: &[u8], count: usize) -> Vec<u64> {
     out
 }
 
+/// Inverse of the encoder's zigzag delta of `order` (`_delta_decode`), in
+/// place over values of `width` bytes: unzigzag, then `order` wrapping
+/// cumulative sums in that width.
+fn undelta(bits: &mut [u64], width: usize, order: i64) {
+    let mask = if width == 8 { u64::MAX } else { (1u64 << (8 * width)) - 1 };
+    for v in bits.iter_mut() {
+        let c = *v;
+        *v = (c >> 1) ^ (0u64.wrapping_sub(c & 1) & mask);
+    }
+    for _ in 0..order {
+        let mut sum = 0u64;
+        for v in bits.iter_mut() {
+            sum = sum.wrapping_add(*v) & mask;
+            *v = sum;
+        }
+    }
+}
+
+const MAGNITUDE: i64 = 0x7FFF_FFFF_FFFF_FFFF;
+
 fn buffer(descriptor: &Json, body: &[u8]) -> Res<Buffer> {
     let parts = descriptor.as_arr()?;
-    if parts.len() != 3 {
-        return Err("buffer descriptor is not [dtype, offset, count]".into());
-    }
+    // `[dtype, offset, count]`, or with a fourth element: the delta order
+    let order = match parts.len() {
+        3 => 0,
+        4 => match parts[3].as_int()? {
+            order @ 1..=2 => order,
+            _ => return Err("unknown delta order".into()),
+        },
+        _ => return Err("buffer descriptor is not [dtype, offset, count]".into()),
+    };
     let dtype = Dtype::parse(parts[0].as_str()?)?;
     let (offset, count) = (parts[1].as_int()?, parts[2].as_int()?);
     if offset < 0 || count < 0 {
@@ -435,12 +461,22 @@ fn buffer(descriptor: &Json, body: &[u8]) -> Res<Buffer> {
         return Err("buffer outside the body".into());
     }
     let planes = &body[offset..end];
-    let bits = match dtype.width() {
+    let mut bits: Vec<u64> = match dtype.width() {
         1 => planes.iter().map(|&b| b as u64).collect(),
         2 => gather::<2>(planes, count),
         4 => gather::<4>(planes, count),
         _ => gather::<8>(planes, count),
     };
+    if order > 0 {
+        undelta(&mut bits, dtype.width(), order);
+        if dtype == Dtype::F8 {
+            // order keys back to float64 bits (`_from_ordered`)
+            for v in bits.iter_mut() {
+                let key = *v as i64;
+                *v = (key ^ ((key >> 63) & MAGNITUDE)) as u64;
+            }
+        }
+    }
     Ok(Buffer { dtype, bits })
 }
 
@@ -635,9 +671,192 @@ struct Context {
     anchors: Option<Anchors>,
     starts: Option<Vec<i64>>,
     decoded: HashMap<String, Arc<Vec<f64>>>,
+    /// Row-aligned `dict` codes (`ahead`) and the whole-sample mask of each
+    /// decoded `spline` column (`xor`), by channel.
+    ints: HashMap<String, Vec<i64>>,
+    masks: HashMap<String, Vec<bool>>,
     dates: Option<(String, Vec<f64>)>,
-    /// Per lap: the point rows of the last spline over `dates` and its basis.
-    splines: Vec<Option<(Vec<i64>, telcols::Basis)>>,
+    /// Per lap: the point rows and pad dates of the last spline over `dates` and its basis.
+    splines: Vec<Option<(Vec<i64>, PadKey, telcols::Basis)>>,
+    /// The laps' pad rows (header `pads`).
+    pads: Option<Pads>,
+}
+
+/// Per lap: the pad point before and after the lap, `(date, value)`.
+type PadPoints = Vec<[Option<(f64, f64)>; 2]>;
+/// The dates' bits of a lap's two pad points (part of a cached basis' key).
+type PadKey = [Option<u64>; 2];
+
+const PAD_POS_BEFORE: usize = 0;
+const PAD_POS_AFTER: usize = 1;
+const PAD_CAR_BEFORE: usize = 2;
+const PAD_CAR_AFTER: usize = 3;
+const PAD_AXES: [&str; 3] = ["x", "y", "z"];
+
+/// The pad rows of a file's laps (header `pads`: `flags`, one u1 per lap,
+/// bit `side` set when the lap has that side; `vals`, signed integers, per
+/// lap and set bit in bit order: a position row `d, x, y, z`, a car row
+/// `d, speed`; `0 < d < 2**40` ms). `_Pads` in the Python codec.
+struct Pads {
+    flags: Vec<u8>,
+    d: [Vec<i64>; 4],
+    xyz: [Vec<[f64; 3]>; 2],
+    speed: [Vec<f64>; 2],
+}
+
+impl Pads {
+    fn read(flags: Buffer, vals: Buffer, laps: usize) -> Res<Pads> {
+        if flags.dtype != Dtype::U1 || flags.bits.len() != laps {
+            return Err("pad flags do not match the laps".into());
+        }
+        if !vals.dtype.signed() {
+            return Err("pad values are not signed integers".into());
+        }
+        let values = vals.to_i64()?;
+        let mut pads = Pads {
+            flags: vec![0u8; laps],
+            d: [vec![0i64; laps], vec![0i64; laps], vec![0i64; laps], vec![0i64; laps]],
+            xyz: [vec![[0.0f64; 3]; laps], vec![[0.0f64; 3]; laps]],
+            speed: [vec![0.0f64; laps], vec![0.0f64; laps]],
+        };
+        let mut at = 0usize;
+        for (lap, &flag) in flags.bits.iter().enumerate() {
+            if flag >= 16 {
+                return Err("unknown pad flag".into());
+            }
+            pads.flags[lap] = flag as u8;
+            for side in 0..4usize {
+                if (flag >> side) & 1 == 0 {
+                    continue;
+                }
+                let width = if side < PAD_CAR_BEFORE { 4 } else { 2 };
+                let part = values.get(at..at + width).ok_or("pad values do not match their flags")?;
+                let d = part[0];
+                if !(d > 0 && (d as f64) < MS_LIMIT) {
+                    return Err("pad offset out of range".into());
+                }
+                pads.d[side][lap] = d;
+                if side < PAD_CAR_BEFORE {
+                    pads.xyz[side][lap] = [part[1] as f64, part[2] as f64, part[3] as f64];
+                } else {
+                    pads.speed[side - PAD_CAR_BEFORE][lap] = part[1] as f64;
+                }
+                at += width;
+            }
+        }
+        if at != values.len() {
+            return Err("pad values do not match their flags".into());
+        }
+        Ok(pads)
+    }
+
+    fn has(&self, side: usize, lap: usize) -> bool {
+        (self.flags[lap] >> side) & 1 == 1
+    }
+
+    /// Per lap, the date of one side when flagged: `T0 + ms * 10**6` (i64
+    /// wrapping) as float64, `ms = -d` before the lap and `ms_last + d` after
+    /// it (`ms_last` = the lap's last row's `rint(time * 1000)`, which must be
+    /// usable). `_Pads.dates` in the Python codec.
+    fn dates(&self, side: usize, starts: &[i64], time: &[f64], rows: &Rows) -> Res<Vec<Option<f64>>> {
+        let mut out = Vec::with_capacity(rows.sizes.len());
+        for (lap, (start, stop)) in rows.laps().enumerate() {
+            if !self.has(side, lap) {
+                out.push(None);
+                continue;
+            }
+            let d = self.d[side][lap];
+            let ms = if side == PAD_POS_BEFORE || side == PAD_CAR_BEFORE {
+                -d
+            } else {
+                let last = if stop > start { (time[stop - 1] * 1000.0).round_ties_even() } else { f64::NAN };
+                if !(last.abs() < MS_LIMIT) {
+                    return Err("pad row after a lap without a usable last time".into());
+                }
+                last as i64 + d
+            };
+            out.push(Some(starts[lap].wrapping_add(ms.wrapping_mul(1_000_000)) as f64));
+        }
+        Ok(out)
+    }
+
+    /// The pad points of the `x`/`y`/`z` spline (`axis` 0, 1, 2).
+    fn position_points(&self, axis: usize, starts: &[i64], time: &[f64], rows: &Rows) -> Res<PadPoints> {
+        let before = self.dates(PAD_POS_BEFORE, starts, time, rows)?;
+        let after = self.dates(PAD_POS_AFTER, starts, time, rows)?;
+        Ok((0..rows.sizes.len())
+            .map(|lap| {
+                [
+                    before[lap].map(|date| (date, self.xyz[0][lap][axis])),
+                    after[lap].map(|date| (date, self.xyz[1][lap][axis])),
+                ]
+            })
+            .collect())
+    }
+
+    /// The pad points of the `integs` spline: before the lap `speed / 3.6 *
+    /// t` (`t = -d / 1000`), after it `d_last + speed / 3.6 * (t - t_last)`
+    /// (`t = (ms_last + d) / 1000`, `d_last`/`t_last` the lap's last car
+    /// row). A flagged side on a lap without a car row is an error.
+    fn car_points(
+        &self,
+        starts: &[i64],
+        time: &[f64],
+        distance: &[f64],
+        anchors: &Anchors,
+        rows: &Rows,
+    ) -> Res<PadPoints> {
+        let before = self.dates(PAD_CAR_BEFORE, starts, time, rows)?;
+        let after = self.dates(PAD_CAR_AFTER, starts, time, rows)?;
+        let mut out = Vec::with_capacity(rows.sizes.len());
+        for (lap, (start, stop)) in rows.laps().enumerate() {
+            let (b, a) = (before[lap], after[lap]);
+            if b.is_none() && a.is_none() {
+                out.push([None, None]);
+                continue;
+            }
+            if stop == start || !anchors.has_prev[stop - 1] {
+                return Err("car pad row on a lap without a car row".into());
+            }
+            let b = b.map(|date| {
+                let t = (-self.d[PAD_CAR_BEFORE][lap]) as f64 / 1000.0;
+                (date, self.speed[0][lap] / 3.6 * t)
+            });
+            let a = a.map(|date| {
+                let row = anchors.prev[stop - 1] as usize;
+                let ms_last = (time[stop - 1] * 1000.0).round_ties_even() as i64;
+                let t = (ms_last + self.d[PAD_CAR_AFTER][lap]) as f64 / 1000.0;
+                (date, distance[row] + self.speed[1][lap] / 3.6 * (t - time[row]))
+            });
+            out.push([b, a]);
+        }
+        Ok(out)
+    }
+}
+
+/// The pad points a `spline`/`integs` column takes (`"pad": true`), else None
+/// (`_DecodeContext.pad_points`): the car pads with `distance`, otherwise the
+/// position pads of the column's key.
+fn pad_points(ctx: &Context, descriptor: &Json, time: &[f64], distance: Option<&[f64]>) -> Res<Option<PadPoints>> {
+    match descriptor.get("pad") {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => return Ok(None),
+        Some(Json::Bool(true)) => {}
+        Some(_) => return Err("'pad' is not a boolean".into()),
+    }
+    let (pads, starts, rows) = match (&ctx.pads, &ctx.starts, &ctx.rows) {
+        (Some(pads), Some(starts), Some(rows)) => (pads, starts, rows),
+        _ => return Err("'pad' column without the pad rows".into()),
+    };
+    if let Some(distance) = distance {
+        let anchors = ctx.anchors.as_ref().ok_or("'pad' column without the car rows")?;
+        return pads.car_points(starts, time, distance, anchors, rows).map(Some);
+    }
+    let axis = match descriptor.get("key") {
+        Some(Json::Str(key)) => PAD_AXES.iter().position(|axis| axis == key),
+        _ => None,
+    }
+    .ok_or("'pad' on a column other than x, y, z")?;
+    pads.position_points(axis, starts, time, rows).map(Some)
 }
 
 const MS_LIMIT: f64 = (1u64 << 40) as f64;
@@ -749,6 +968,61 @@ fn kernel<T>(result: Result<T, &'static str>) -> Res<T> {
     result.map_err(str::to_owned)
 }
 
+/// The car rows of an `interp`/`lerp` column into `out` (`_decode_anchor_part`):
+/// a value encoding, or `ahead` (`DistanceToDriverAhead` from the driver ahead's
+/// whole speed, a chain over the car rows like `integ`).
+fn anchor_part(
+    descriptor: &Json,
+    body: &[u8],
+    out: &mut [f64],
+    anchors: &Anchors,
+    decoded: &HashMap<String, Arc<Vec<f64>>>,
+    ints: &HashMap<String, Vec<i64>>,
+) -> Res<()> {
+    if !matches!(descriptor.get("enc"), Some(Json::Str(enc)) if enc == "ahead") {
+        let values = values_f64(descriptor, body, anchors.rows.len())?;
+        scatter(out, &anchors.rows, &values);
+        return Ok(());
+    }
+    let total = out.len();
+    let codes = match descriptor.get("codes") {
+        Some(Json::Str(name)) => ints.get(name).filter(|codes| codes.len() == total),
+        _ => None,
+    }
+    .ok_or("'ahead' column without its codes")?;
+    let distance = Context::channel(decoded, descriptor, "distance", total)?;
+    let time = Context::channel(decoded, descriptor, "time", total)?;
+    // `_ahead_pairs`: consecutive car rows of a lap with the same driver ahead
+    let (mut rows, mut prev) = (Vec::new(), Vec::new());
+    let mut predicted = vec![false; total];
+    for (&i, &p) in anchors.integ.iter().zip(&anchors.integ_prev) {
+        let (iu, pu) = (i as usize, p as usize);
+        if codes[iu] == codes[pu]
+            && codes[iu] >= 0
+            && time[iu] > time[pu]
+            && distance[iu].is_finite()
+            && distance[pu].is_finite()
+        {
+            rows.push(i);
+            prev.push(p);
+            predicted[iu] = true;
+        }
+    }
+    let rest: Vec<i64> = anchors.rows.iter().copied().filter(|&r| !predicted[r as usize]).collect();
+    let rest_values = values_f64(descriptor.need("rest")?, body, rest.len())?;
+    scatter(out, &rest, &rest_values);
+    let speeds = buffer(descriptor.need("v")?, body)?;
+    if !(speeds.dtype.signed() || speeds.dtype.unsigned()) || speeds.bits.len() != rows.len() {
+        return Err("'ahead' speeds do not match their rows".into());
+    }
+    let speeds = speeds.ints_to_f64()?;
+    let zigzag = buffer(descriptor.need("res")?, body)?.residuals(rows.len())?;
+    let increments: Vec<f64> = (0..rows.len())
+        .map(|k| speeds[k] / 3.6 * (time[rows[k] as usize] - time[prev[k] as usize]))
+        .collect();
+    kernel(telcols::ahead(out, &rows, &prev, &increments, distance, &zigzag))
+}
+
 /// Per lap, the spline through the rows `points` flags, evaluated at the
 /// lap's other rows, in row order (`telcols::spline` with the targets every
 /// caller passes: `flatnonzero(~points)`; NaN predictions are 0.0). A lap
@@ -760,7 +1034,8 @@ fn spline_shared(
     values: &[f64],
     points: &[bool],
     sizes: &[i64],
-    cache: &mut Vec<Option<(Vec<i64>, telcols::Basis)>>,
+    pads: Option<&PadPoints>,
+    cache: &mut Vec<Option<(Vec<i64>, PadKey, telcols::Basis)>>,
 ) -> Vec<f64> {
     cache.resize_with(sizes.len(), || None);
     let mut out = Vec::with_capacity(points.len());
@@ -775,14 +1050,23 @@ fn spline_shared(
         if off.is_empty() {
             continue;
         }
-        if !matches!(&cache[lap], Some((rows, _)) if *rows == on) {
-            let xd: Vec<f64> = on.iter().map(|&r| dates[r as usize]).collect();
+        // the pad rows, when the column takes them: the lap's first and last point
+        let pad = pads.and_then(|pads| pads.get(lap)).copied().unwrap_or([None, None]);
+        let key: PadKey = [pad[0].map(|(d, _)| d.to_bits()), pad[1].map(|(d, _)| d.to_bits())];
+        if !matches!(&cache[lap], Some((rows, k, _)) if *rows == on && *k == key) {
+            let mut xd: Vec<f64> = Vec::with_capacity(on.len() + 2);
+            xd.extend(pad[0].map(|(d, _)| d));
+            xd.extend(on.iter().map(|&r| dates[r as usize]));
+            xd.extend(pad[1].map(|(d, _)| d));
             let xe: Vec<f64> = off.iter().map(|&r| dates[r as usize]).collect();
             let basis = timed!("b.new", telcols::Basis::new(&xd, &xe));
-            cache[lap] = Some((on, basis));
+            cache[lap] = Some((on, key, basis));
         }
-        let Some((rows, basis)) = &cache[lap] else { unreachable!() };
-        let yd: Vec<f64> = rows.iter().map(|&r| values[r as usize]).collect();
+        let Some((rows, _, basis)) = &cache[lap] else { unreachable!() };
+        let mut yd: Vec<f64> = Vec::with_capacity(rows.len() + 2);
+        yd.extend(pad[0].map(|(_, v)| v));
+        yd.extend(rows.iter().map(|&r| values[r as usize]));
+        yd.extend(pad[1].map(|(_, v)| v));
         let first = out.len();
         out.resize(first + off.len(), 0.0);
         timed!("b.eval", basis.evaluate(&yd, &mut out[first..]));
@@ -834,8 +1118,10 @@ fn column_f64(descriptor: &Json, body: &[u8], total: usize, ctx: &mut Context) -
                 (&lerp_rows.0, &lerp_rows.1, &lerp_rows.2, &lerp_rows.3)
             };
             let mut out = vec![0.0f64; total];
-            let anchor_values = values_f64(descriptor.need("anchor")?, body, anchors.rows.len())?;
-            scatter(&mut out, &anchors.rows, &anchor_values);
+            timed!(
+                "k.anchor",
+                anchor_part(descriptor.need("anchor")?, body, &mut out, anchors, &ctx.decoded, &ctx.ints)?
+            );
             let rest_values = values_f64(descriptor.need("rest")?, body, rest.len())?;
             scatter(&mut out, rest, &rest_values);
             let zigzag = buffer(descriptor.need("res")?, body)?.residuals(predicted.len())?;
@@ -855,7 +1141,31 @@ fn column_f64(descriptor: &Json, body: &[u8], total: usize, ctx: &mut Context) -
             Ok(out)
         }
         "spline" => {
-            let whole = buffer(descriptor.need("mask")?, body)?.unpack(total)?;
+            let mut whole = buffer(descriptor.need("mask")?, body)?.unpack(total)?;
+            if let Some(reference) = descriptor.present("xor") {
+                let other = match reference {
+                    Json::Str(name) => ctx.masks.get(name).filter(|mask| mask.len() == total),
+                    _ => None,
+                }
+                .ok_or("'spline' mask without its reference")?;
+                for (bit, &o) in whole.iter_mut().zip(other) {
+                    *bit ^= o;
+                }
+            }
+            match descriptor.get("xor_cars") {
+                None | Some(Json::Null) | Some(Json::Bool(false)) => {}
+                Some(Json::Bool(true)) => {
+                    // the mask XOR the non-car rows
+                    let anchors = ctx.anchors.as_ref().ok_or("'spline' mask without the car rows")?;
+                    for (bit, &car) in whole.iter_mut().zip(&anchors.mask) {
+                        *bit ^= !car;
+                    }
+                }
+                Some(_) => return Err("'spline' mask without the car rows".into()),
+            }
+            if let Some(Json::Str(key)) = descriptor.get("key") {
+                ctx.masks.insert(key.clone(), whole.clone());
+            }
             let ints = buffer(descriptor.need("ints")?, body)?.ints_to_f64()?;
             let (points, targets) = split_rows(&whole);
             if ints.len() != points.len() {
@@ -864,8 +1174,12 @@ fn column_f64(descriptor: &Json, body: &[u8], total: usize, ctx: &mut Context) -
             let mut out = vec![0.0f64; total];
             scatter(&mut out, &points, &ints);
             let zigzag = buffer(descriptor.need("res")?, body)?.residuals(targets.len())?;
-            let mut predicted =
-                timed!("k.spline", spline_shared(dates, &out, &whole, &sizes, &mut ctx.splines));
+            let time = Context::channel(&ctx.decoded, descriptor, "time", total)?;
+            let pads = pad_points(ctx, descriptor, time, None)?;
+            let mut predicted = timed!(
+                "k.spline",
+                spline_shared(dates, &out, &whole, &sizes, pads.as_ref(), &mut ctx.splines)
+            );
             kernel(telcols::apply(&mut predicted, &zigzag))?;
             scatter(&mut out, &targets, &predicted);
             Ok(out)
@@ -901,9 +1215,11 @@ fn column_f64(descriptor: &Json, body: &[u8], total: usize, ctx: &mut Context) -
             );
             if enc == "integs" {
                 let spl = buffer(descriptor.need("spl")?, body)?.residuals(anchors.others.len())?;
+                let pads = pad_points(ctx, descriptor, time, Some(&out))?;
+                let anchors = ctx.anchors.as_ref().ok_or("'integ' column without anchors")?;
                 let mut between = timed!(
                     "k.spline",
-                    spline_shared(dates, &out, &anchors.mask, &sizes, &mut ctx.splines)
+                    spline_shared(dates, &out, &anchors.mask, &sizes, pads.as_ref(), &mut ctx.splines)
                 );
                 kernel(telcols::apply(&mut between, &spl))?;
                 scatter(&mut out, &anchors.others, &between);
@@ -974,7 +1290,11 @@ pub struct File {
     columns: HashMap<(String, String), Column>,
 }
 
-const FORMAT_VERSION: i64 = 2;
+const FORMAT_VERSION: i64 = 3;
+/// Header fields this decoder knows (`HEADER_FIELDS` of `columnar_telemetry.py`): a file with
+/// another one is refused, so a later addition is never skipped in silence.
+const HEADER_FIELDS: [&str; 7] =
+    ["version", "laps", "neighbours", "anchors", "dates", "columns", "pads"];
 const HEADER_SIZE: usize = 4;
 
 /// Decode a file body (the decompressed zstd frame).
@@ -991,6 +1311,11 @@ pub fn decode(body: &[u8]) -> Res<File> {
     let laps = header.need("laps")?.as_arr()?;
     if header.get("version").map(Json::as_int).transpose()? != Some(FORMAT_VERSION) {
         return Err("unsupported version".into());
+    }
+    if let Some((key, _)) =
+        header.as_obj()?.iter().find(|(key, _)| !HEADER_FIELDS.contains(&key.as_str()))
+    {
+        return Err(format!("unknown header field {key:?}"));
     }
 
     // Per (channel, kind): the sum of the laps' lengths.
@@ -1048,13 +1373,25 @@ pub fn decode(body: &[u8]) -> Res<File> {
             starts = Some(dates.bits.into_iter().map(|v| v as i64).collect());
         }
     }
+    let pads = match header.present("pads") {
+        None => None,
+        Some(pads) => {
+            let rows = rows.as_ref().ok_or("pad rows without the row layout")?;
+            let flags = buffer(pads.need("flags")?, buffers)?;
+            let vals = buffer(pads.need("vals")?, buffers)?;
+            Some(Pads::read(flags, vals, rows.sizes.len())?)
+        }
+    };
     let mut ctx = Context {
         rows,
         anchors,
         starts,
         decoded: HashMap::new(),
+        ints: HashMap::new(),
+        masks: HashMap::new(),
         dates: None,
         splines: Vec::new(),
+        pads,
     };
     let mut columns: HashMap<(String, String), Column> = HashMap::new();
     for descriptor in header.need("columns")?.as_arr()? {
@@ -1075,6 +1412,9 @@ pub fn decode(body: &[u8]) -> Res<File> {
                 let values = buffer(descriptor.need("buf")?, buffers)?.to_i64()?;
                 if values.len() != total {
                     return Err("column length does not match its laps".into());
+                }
+                if kind == "dict" && ctx.rows.as_ref().is_some_and(|rows| values.len() == rows.total) {
+                    ctx.ints.insert(key.clone(), values.clone());
                 }
                 Column::Ints(values)
             }
@@ -1173,11 +1513,11 @@ mod tests {
 
     #[test]
     fn corrupt_layouts_are_declined() {
-        let huge = r#"{"version":2,"laps":[{"lap":1,"keys":["t"],"arrays":{"t":["f8",1000000000000]}}],"columns":[]}"#;
+        let huge = r#"{"version":3,"laps":[{"lap":1,"keys":["t"],"arrays":{"t":["f8",1000000000000]}}],"columns":[]}"#;
         assert!(decode(&body_of(huge)).err().unwrap().contains("outside the body"));
-        let twice = r#"{"version":2,"laps":[{"lap":1,"keys":["t"],"arrays":{"t":["f8",0],"t":["f8",0]}}],"columns":[]}"#;
+        let twice = r#"{"version":3,"laps":[{"lap":1,"keys":["t"],"arrays":{"t":["f8",0],"t":["f8",0]}}],"columns":[]}"#;
         assert!(decode(&body_of(twice)).err().unwrap().contains("twice"));
-        let empty = r#"{"version":2,"laps":[{"lap":3,"keys":["t"],"arrays":{"t":["f8",0]}}],"columns":[{"key":"t","kind":"f8","enc":"f64","buf":["<f8",0,0]}]}"#;
+        let empty = r#"{"version":3,"laps":[{"lap":3,"keys":["t"],"arrays":{"t":["f8",0]}}],"columns":[{"key":"t","kind":"f8","enc":"f64","buf":["<f8",0,0]}]}"#;
         let file = decode(&body_of(empty)).unwrap();
         let laps = file.laps().unwrap();
         assert_eq!(laps.len(), 1);

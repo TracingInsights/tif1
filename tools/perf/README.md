@@ -56,6 +56,47 @@ Run them from the repo root. Reports and numbers of a round are in `.agents/perf
   `nemea_chart_parity.py`: every chart of two trees, artists and pixels.
 - `nemea_thread_memory.py`: memory of repeated sessions read by eight threads, for a fixed number of rounds.
 
+## Paros round (2026-12-25), P10: survey of calls nobody timed
+
+- `paros_p10_api_scan.py`: lists the public functions and methods that the round notes and the perf tools never
+  mention but the docs do. It reads the sources with `ast` and does not import tif1.
+- `paros_p10_survey.py`: fresh-process flows for those calls (Jupyter helpers, assets, plotting lookups, event
+  methods, the fastf1 `Cache` class, circuit markers, async twins, Ergast paging, ten sessions in one process,
+  threads on different sessions, the CLI), cold flows on the real CDN (practice, sprint weekend, testing, a wet
+  race; each is read again from the cache it wrote and the answers are compared), and `--examples DIR` for the
+  scripts in `examples/`. `P10_TRACE=1` adds tif1's debug log with times. The docstring has the usage and the
+  pitfalls; the report is `.agents/perf-paros/P10.md`, the raw output `.agents/perf-paros/P10_runs/`.
+- `paros_p10_loop_memory.py`: loads the same sessions with telemetry again and again and prints RSS beside the
+  live `Session` objects and polars/pandas frames after each one: a reference leak or memory the allocator keeps.
+- `paros_p10_session_files.py`: HEAD requests on jsDelivr for `session_laptimes.json` of every testing day and
+  of round 1, to see which sessions make a cold `load()` fall back to per-driver files.
+
+## Paros round (2026-12-25): the first download
+
+Each docstring has the usage and the pitfalls. Reports: `.agents/perf-paros/` (local only).
+
+- `box_run.py`: copies the tree to the test machine and runs one command there under a lock.
+- `paros_split.py`: where the time of a cold race goes when it is read from the `tel.v3` files.
+- `paros_p4_cold_local.py`: cold A/B of two trees against a local, throttled CDN over TLS. `--verify` compares the
+  values. `paros_p11_cold.py`: the same when each tree reads files of its own. `paros_laps_per_file.sh`: 10 against
+  20 laps per file. `paros_final_cold.sh`: the whole round against `main`, both libraries, two links.
+  `paros_p4_link_probe.py`, `paros_p5_jsdelivr.py`: transfers from the real CDN.
+- `paros_p1_cold_parity.py`, `paros_p2_parity.py`: a cold run and the next process, two trees.
+  `paros_p1_frames.py`, `paros_p2_probe.py`: the frame builds alone. `paros_dtype_cold_warm.py`: dtypes of a first
+  read against the cache. `paros_frame_columns.py`: which columns of two dumped frames differ.
+- `paros_p3_cold.py`, `paros_p3_body_cache.py`: what a cold wave writes to the cache and what the next process pays.
+- `paros_p5_bytes.py`, `paros_p5_encode.py`, `paros_p5_chunks.py`, `paros_p5_v3proto.py`, `paros_p11_bytes.py`:
+  which buffers hold the bytes of a file, and what each encoder part saves.
+- `paros_p6_survey.py`: the formats on a sample of every season. `paros_p6_anchor_ab.py`,
+  `paros_p6_distance_probe.py`: the car-row filter and the distance prediction.
+- `paros_p7_cdn_probe.py`, `paros_p7_cold_local.py`: how the CDN answers for a missing file, and cold runs with and
+  without the season index.
+- `paros_p8_encode_bench.py`, `paros_p8_zstd_levels.py`: encode time, and the zstd settings.
+- `paros_p9_cold_scripts.py` (children in `paros_p9_child.py`): short cold scripts with the new files.
+- `paros_p12_spline.py`, `paros_p12_search.py`, `paros_p12_encode.py`: why the position spline missed (start of the
+  lap, samples outside the lap) and the encoder fix. Written for `tel.v2`. `paros_p13_decode.py`: decode time of
+  files written with and without an encoder part.
+
 ## Pitfalls
 
 - Compile both trees and the environment first (`python -m compileall -q`). With

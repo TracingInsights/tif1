@@ -2,8 +2,8 @@
 
     python tools/perf/box_run.py --id NM3 -- '$PY tools/perf/mycenae_ab.py --pairs 8 ... --out ab.json'
 
-It sends `src`, `tests`, `tools/perf`, `native`, `pyproject.toml` and `uv.lock` of the current tree to
-`/data/home/nemea/<ID>` (changed trees only), takes the one lock of the sandbox, waits until other work
+It sends `src`, `tests`, `tools/data`, `tools/perf`, `native`, `design`, `pyproject.toml`, `uv.lock` and the notes
+of the round (`TIF1_BOX_NOTES`, default `.agents/perf-paros`) of the current tree to `$TIF1_BOX_ROOT/<ID>` (changed trees only), takes the one lock of the sandbox, waits until other work
 on it is quiet, runs the command there with bash and prints its output. `$R` (the round's folder with
 `control`, `control_nohuge`, `cache/warm`), `$PY`, `$ID` and `$C` (the tree) are set; PYTHONPATH is
 the tree's `src`. Quote the command so that the laptop's shell does not expand these.
@@ -22,7 +22,8 @@ load average before and after, which lags by a minute: a timing is valid when it
 Pitfalls: 4 cores and 8 GB there, so pools are smaller than on a laptop with 32 threads. The free
 plan has one sandbox, shared with other projects: never touch anything outside `/data/home/nemea`. No
 secrets go there. The sandbox pauses when idle: `instabox resume $TIF1_BOX`.
-Set `TIF1_BOX` to the name of the sandbox.
+Set `TIF1_BOX` to the name of the sandbox, and `TIF1_BOX_ROOT` to the folder of the round there (it holds
+`venv`, `control`, `cache/warm` and `home`; default `/data/home/nemea`).
 
 The command starts with `TIF1_OFFLINE_MODE=true` and the warm cache in `TIF1_CACHE_DIR`. The unit and
 integration suites need the defaults: begin their command with `unset TIF1_CACHE_DIR TIF1_OFFLINE_MODE`.
@@ -46,9 +47,19 @@ from collections.abc import Iterator
 from pathlib import Path
 
 BOX = os.environ.get("TIF1_BOX", "")
-ROOT = "/data/home/nemea"
+ROOT = os.environ.get("TIF1_BOX_ROOT", "/data/home/nemea")
 LOCKS = Path.home() / ".cache" / "tif1-perf" / "box-locks"
-PARTS = ("src", "tests", "tools/perf", "native", "pyproject.toml", "uv.lock", ".agents/perf-nemea")
+PARTS = (
+    "src",
+    "tests",
+    "tools/data",
+    "tools/perf",
+    "native",
+    "design",
+    "pyproject.toml",
+    "uv.lock",
+    os.environ.get("TIF1_BOX_NOTES", ".agents/perf-paros"),
+)
 SKIP = ("__pycache__", ".pytest_cache", "native/target/")
 PERF_FIXTURES = "tests/fixtures/perf"
 

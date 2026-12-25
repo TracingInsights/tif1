@@ -7,6 +7,68 @@ The project uses semantic versioning. Release dates are listed in `YYYY-MM-DD` f
 
 ## [Unreleased]
 
+### Summary
+
+This round makes the first download of a session faster. Most of the gain needs
+new data files, which the data repositories do not publish yet. tif1 uses them
+by itself for each season that has them. Until then the files of today answer.
+
+Measured on the 2025 Bahrain race with an empty cache and a fast connection:
+
+- With the new files, a script that reads the telemetry of the whole race takes
+  1.3 s instead of 4.4 s on pandas and 4.7 s on polars. On a slow connection
+  (8 MB/s) it takes about 2 s instead of 10 s. The download is about 6 MB instead of
+  71 MB.
+- With today's files, a script that reads four drivers takes about 4% less time,
+  and one that reads the whole race on polars 4 to 12% less. Shorter scripts take
+  the same time.
+
+### Added
+
+- The columnar telemetry files (`{driver}/tel.v3.{first}.bin`) and the session
+  bundle (`session.v1.bin`) are on by default for the sessions that have them.
+  A season that is published completely is named in tif1. For the seasons from
+  2026 on, a small file per season (`formats.v1.json`) lists the sessions, and
+  a cold `get_session()` asks for it at most every 6 hours (24 hours when the
+  season has none). `telemetry_columnar` and `session_bundle` are now `None`
+  (automatic) by default. `True` always asks for the new files, `False` never.
+  `TIF1_TELEMETRY_COLUMNAR=auto` and `TIF1_SESSION_BUNDLE=auto` select the default.
+- Version 3 of the columnar telemetry files. A race is 42% smaller than in
+  version 2, which was never published: 6.2 MB instead of 10.7 MB. The values are
+  the same, bit for bit. The reader needs `tif1-native` 0.4.0. Without it, tif1
+  reads the lap JSON.
+- Data tools: `tools/data/build_formats_index.py` writes the list of a season.
+  `encode_driver_telemetry.py` encodes a whole season checkout (`--repo-dir`),
+  works on several drivers at once (`--jobs`) and goes on after a stop.
+  `encode_session_bundle.py --skip-unchanged` keeps bundles that did not change.
+
+### Changed
+
+- The first read of a driver's telemetry, or of a whole race, builds the lap
+  frames from one table per driver instead of one frame at a time. The 1,128
+  laps of a race take about 100 ms instead of 300 ms on pandas. On polars it is
+  about 200 ms less for a race, and a cold `fetch_all_laps_telemetry()` uses 65 to
+  107 MB more memory at its peak.
+- The new telemetry files are downloaded over the connections that are already
+  open, all files of a driver at once, and without importing niquests.
+- The cache stores the new telemetry files as they were downloaded. The cache of
+  a race is 78 MB instead of 140 MB. An older tif1 that reads this cache may
+  download some laps again.
+- On pandas, `Status` and `Source` of `get_fastest_laps_tels()` are `object`
+  columns, as in every other telemetry frame. They were `str`.
+- `load()` of a testing day no longer asks twice for a lap file that does not
+  exist: about 220 ms less. `get_testing_session()` on polars and
+  `tif1.jupyter` no longer import pandas.
+
+### Fixed
+
+- The 2021 sprints load (`get_session(2021, "British Grand Prix", "Sprint")`).
+  Their data folder has another name, so they raised `DataNotFoundError`.
+- On pandas, `laps.telemetry`, `car_data` and padded reads gave `str` columns for
+  `Status` and `Source` when the script had not called `load()`, and `object`
+  columns after it. They are `object` now. `DriverAhead` also has the same type
+  both ways.
+
 ## [0.12.0] - 2026-12-24
 
 ### Summary

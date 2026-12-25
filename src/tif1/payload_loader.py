@@ -172,10 +172,12 @@ class NiquestsTransport:
         """Fetch ``url`` and return the (content-decoded) body: binary payloads.
 
         The columnar telemetry files (Gortyn G3) come through here. Until
-        niquests is warm the request rides the first wave's stdlib
-        connections, as a telemetry wave's JSON requests do (and, like them,
-        counts toward the niquests warm-up of :func:`tif1.first_wave.bridge_open`);
-        a ``404`` there is final, anything else but a ``200`` goes to niquests.
+        niquests is warm the request rides the stdlib connections of the
+        first wave, or of a client built on demand when no wave ran
+        (:func:`tif1.first_wave.files_open`, Paros P4); it does not count
+        toward the niquests warm-up, so a wave of files never imports
+        niquests. A ``404`` there is final, anything else but a ``200`` goes
+        to niquests.
 
         Raises:
             DataNotFoundError: HTTP 404.
@@ -186,7 +188,7 @@ class NiquestsTransport:
 
         if timeout is None:
             timeout = get_config().get("timeout", 30)
-        if first_wave.bridge_open():
+        if first_wave.files_open():
             status, content = first_wave.fetch_status(url, timeout=timeout)
             if status == 200 and content is not None:
                 return content

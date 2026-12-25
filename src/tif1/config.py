@@ -55,6 +55,11 @@ def _to_bool(value: str) -> bool:
     raise ValueError(f"Invalid boolean value: {value}")
 
 
+def _to_switch(value: str) -> bool | None:
+    """A boolean, or None for ``auto`` (the files are asked for where they are announced)."""
+    return None if value.strip().lower() == "auto" else _to_bool(value)
+
+
 def _to_list(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
@@ -220,18 +225,20 @@ class Config:
             "lazy_telemetry_background_requests": 22,
             # Gortyn G3 / Naxos N7: a cold wave of two or more laps of one
             # driver asks for the driver's columnar files
-            # ({driver}/tel.v2.{first}.bin, ten laps each, ~68% fewer bytes
-            # than the gzipped lap JSON) before the per-lap JSON; a 404 is
-            # remembered in the missing-payload tier, so a session without
-            # files costs one request per session. False: per-lap JSON only.
-            "telemetry_columnar": False,
+            # ({driver}/tel.v3.{first}.bin, ten laps each, ~68% fewer bytes
+            # than the gzipped lap JSON) before the per-lap JSON. None
+            # (automatic, Paros P7): only for a session whose files the
+            # season's formats.v1.json announces (tif1.published_formats), so
+            # a session without files costs no request. True: always ask (a
+            # 404 is remembered in the missing-payload tier: one failed
+            # request per session). False: per-lap JSON only.
+            "telemetry_columnar": None,
             # Corinth C10: a cold session asks for its bundle
             # ({year}/{gp}/{session}/session.v1.bin: drivers.json, the
             # laptimes, session_info.json, weather, race control and the
             # Ergast classification in one zstd file) instead of one request
-            # per file; a 404 is remembered in the missing-payload tier and
-            # the files follow. False until the data repositories publish it.
-            "session_bundle": False,
+            # per file. None, True and False as for telemetry_columnar.
+            "session_bundle": None,
             # Process-pool JSON parsing hurts telemetry-heavy cold starts due to IPC overhead.
             # Keep disabled by default; advanced users can still enable via config/env.
             "json_parse_workers": 0,
@@ -329,8 +336,8 @@ class Config:
             "TIF1_CDN_PRECONNECT": ("cdn_preconnect", _to_bool),
             "TIF1_CDN_FIRST_WAVE": ("cdn_first_wave", _to_bool),
             "TIF1_SESSION_LOOKAHEAD": ("session_lookahead", _to_bool),
-            "TIF1_TELEMETRY_COLUMNAR": ("telemetry_columnar", _to_bool),
-            "TIF1_SESSION_BUNDLE": ("session_bundle", _to_bool),
+            "TIF1_TELEMETRY_COLUMNAR": ("telemetry_columnar", _to_switch),
+            "TIF1_SESSION_BUNDLE": ("session_bundle", _to_switch),
             "TIF1_EXIT_GC_FREEZE": ("exit_gc_freeze", _to_bool),
             "TIF1_CDN_HEDGE": ("cdn_hedge", _to_bool),
             "TIF1_CDN_HEDGE_MAX_DELAY": ("cdn_hedge_max_delay", float),
