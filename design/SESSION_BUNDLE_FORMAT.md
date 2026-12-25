@@ -2,8 +2,8 @@
 
 Status: format v1 (Corinth C10), reader in tif1 behind `session_bundle`
 (default `None`: only sessions that are announced, see "Announcing the files";
-`TIF1_SESSION_BUNDLE`); the data repositories do not publish
-the files yet. Codec: `src/tif1/core_utils/session_bundle.py`; reader:
+`TIF1_SESSION_BUNDLE`); the data repositories have
+the files for the seasons 2018 to 2026. Codec: `src/tif1/core_utils/session_bundle.py`; reader:
 `src/tif1/session_bundle.py`; encoder for the publishing pipeline:
 `tools/data/encode_session_bundle.py`.
 

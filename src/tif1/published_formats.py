@@ -62,7 +62,9 @@ COLUMNAR_TELEMETRY = f"tel.v{COLUMNAR_FORMAT_VERSION}"
 #: then costs one failed request. It saves the request for the index, which a
 #: cold start does not get for free (14 pairs per arm: 24 of 56 won, 31 of 56
 #: for the control against itself).
-COMPLETE_SEASONS: dict[int, frozenset[str]] = {}
+COMPLETE_SEASONS: dict[int, frozenset[str]] = {
+    year: frozenset({SESSION_BUNDLE, COLUMNAR_TELEMETRY}) for year in range(2018, 2027)
+}
 #: The first season whose index is asked for.
 FIRST_INDEXED_SEASON = 2026
 #: Hours after which an index that lacks a format for the session is asked again.

@@ -35,6 +35,8 @@ FILES: dict[str, dict[str, Any]] = {
     "weather.json": {"wT": [0.0], "wAT": [29.1]},
 }
 BOTH = (SESSION_BUNDLE, COLUMNAR_TELEMETRY)
+#: As shipped: the fixture below empties it for the other tests.
+_NAMED_SEASONS = dict(published_formats.COMPLETE_SEASONS)
 INDEX_URL = f"https://cdn.jsdelivr.net/gh/TracingInsights/{YEAR}@main/{INDEX_FILE}"
 _PREFETCH = first_wave.prefetch
 
@@ -92,6 +94,7 @@ def automatic(monkeypatch):
     monkeypatch.setitem(config, "cdn_hedge", False)
     # The tests' season is one whose index is asked for.
     monkeypatch.setattr(published_formats, "FIRST_INDEXED_SEASON", YEAR)
+    monkeypatch.setattr(published_formats, "COMPLETE_SEASONS", {})
     prefetched: list[str] = []
     monkeypatch.setattr(first_wave, "prefetch", lambda urls, **_kwargs: prefetched.extend(urls))
     _next_process()
@@ -726,6 +729,11 @@ def test_a_downloaded_bundle_is_noted_for_the_season_loop(monkeypatch):
 
 
 # -- seasons that do not change any more ---------------------------------------------
+
+
+def test_the_finished_seasons_are_named_with_both_formats():
+    assert set(_NAMED_SEASONS) == set(range(2018, 2027))
+    assert all(formats == set(BOTH) for formats in _NAMED_SEASONS.values())
 
 
 def test_an_earlier_season_is_never_asked_about(automatic, monkeypatch):

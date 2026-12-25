@@ -5,7 +5,14 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tif1 import published_formats
 from tif1.cdn import CDNManager
+
+
+@pytest.fixture(autouse=True)
+def _no_named_seasons(monkeypatch):
+    """The fake configs here lack ``session_bundle``: the requests are those of the JSON files."""
+    monkeypatch.setattr(published_formats, "COMPLETE_SEASONS", {})
 
 
 def test_session_creation_releases_resources_on_failure():

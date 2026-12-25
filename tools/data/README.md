@@ -32,8 +32,11 @@ The formats are described in `design/TELEMETRY_COLUMNAR_FORMAT.md` and
 - `sync_hf_bucket.py` in the season repositories compares file sizes only. A rebuilt file of the same
   size is not uploaded.
 - jsDelivr sometimes answers 403 for a file its edge has not cached ("Package size exceeded the
-  configured limit of 50 MB"), old and new files alike. tif1 then reads Hugging Face, so that copy must
-  be complete. An empty `HF_TOKEN` secret makes every upload fail: read the log of the sync.
+  configured limit of 50 MB"), old and new files alike: 7 of 480 random files. It lasts about a minute,
+  and asking again at once does not help. tif1 then reads Hugging Face, so that copy must be complete.
+- An empty `HF_TOKEN` secret makes every upload to Hugging Face fail: read the log of the sync.
+- Zenodo archives each data release of 2018 to 2025. Two releases within a few minutes collide there, and
+  the later one stays an unpublished draft. Push a correction and publish the files in one release.
 - 2026 had 24 laps of 3 or 4 samples with nine `acc_y` and `acc_z` values (its smoothing). tif1 builds
   no polars frame for such a lap, from the JSON or from the file.
 - The workflow is for seasons that are over. The current season needs new bundles after each session

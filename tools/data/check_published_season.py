@@ -8,6 +8,10 @@ script picks the bundle and ``--per-session`` telemetry files at random, downloa
 from each CDN (``--cdn`` for one of them), and compares every body with its hash. It prints one line
 per CDN and each file that is missing or differs, and exits 1 when there is one.
 
+jsDelivr refuses some files for about a minute (403 "Package size exceeded the configured limit of
+50 MB", old and new files alike). Refused files are asked for again after ``--pause`` seconds, up to
+three times; the line tells how many needed it.
+
 Only the standard library is needed. Pitfalls: run it after the Hugging Face sync has finished.
 jsDelivr can answer a request for ``@main`` from an older commit for up to 12 hours; a file that is
 asked for before it is there can stay a 404 at that edge, so do not run it before the commit is on
@@ -35,6 +39,7 @@ CDNS = {
     "huggingface": "https://huggingface.co/buckets/tracinginsights/{year}/resolve/{path}",
 }
 INDEX, BUNDLE = "formats.v1.json", "session.v1.bin"
+REFUSED = "HTTP Error 403"
 
 
 def get(url: str) -> bytes:
@@ -73,6 +78,7 @@ def main() -> int:
     parser.add_argument("--per-session", type=int, default=2)
     parser.add_argument("--cdn", choices=sorted(CDNS), action="append")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--pause", type=float, default=45.0)
     args = parser.parse_args()
     files = committed(args.repo_dir)
     telemetry = collections.defaultdict(list)
@@ -103,13 +109,24 @@ def main() -> int:
     for cdn in args.cdn or CDNS:
         start = time.perf_counter()
         with ThreadPoolExecutor(8) as pool:
-            results = list(pool.map(check, [(cdn, path) for path in chosen]))
-        problems = [text for text, _size in results if text]
+            results: dict[str, tuple[str, int]] = {}
+            asked, first = chosen, None
+            for attempt in range(4):
+                if attempt:
+                    time.sleep(args.pause)
+                answers = pool.map(check, [(cdn, path) for path in asked])
+                results.update(zip(asked, answers, strict=True))
+                asked = [path for path in asked if REFUSED in results[path][0]]
+                first = len(asked) if first is None else first
+                if not asked:
+                    break
+        problems = [text for text, _size in results.values() if text]
         failed += len(problems)
-        size = sum(size for _text, size in results) / 1e6
+        size = sum(size for _text, size in results.values()) / 1e6
         print(
             f"{cdn}: {len(chosen) - len(problems)} of {len(chosen)} files as committed, "
-            f"{size:.1f} MB, {time.perf_counter() - start:.0f} s"
+            f"{size:.1f} MB, {time.perf_counter() - start:.0f} s, "
+            f"{first} refused at first"
         )
         for text in problems[:20]:
             print("  " + text)
