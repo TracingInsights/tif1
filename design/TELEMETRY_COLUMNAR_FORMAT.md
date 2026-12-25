@@ -1,7 +1,7 @@
 # Columnar telemetry files (`tel.v3`)
 
-Status: format v3 (Paros P11), reader in tif1; the data repositories do not
-publish the files yet. Versions 1 (Gortyn G3) and 2 (Naxos N7) were never
+Status: format v3 (Paros P11), reader in tif1; the data repositories
+have the files for the seasons 2018 to 2026. Versions 1 (Gortyn G3) and 2 (Naxos N7) were never
 published and are replaced: no reader asks for `tel.v1` or `tel.v2` files.
 Codec: `src/tif1/core_utils/columnar_telemetry.py`; native prediction
 kernels: `native/src/telcols.rs` (`tif1_native.tel_integ`, `tel_accx`,

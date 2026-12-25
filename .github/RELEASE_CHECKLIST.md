@@ -130,7 +130,8 @@ If critical issues are found:
 
 ## Version-Specific Notes
 
-### Next release (columnar telemetry files, session bundles)
+### v0.13.0 (columnar telemetry files, session bundles)
+- [ ] Validate `import tif1` and `tif1.__version__ == "0.13.0"`
 - [ ] Release `tif1-native` 0.4.0 to PyPI first; `pyproject.toml` and `uv.lock` require `tif1-native>=0.4.0`
 - [ ] Encode the files to publish with the released 0.4.0 (`encode_driver_telemetry.py --verify`), not with an older local build
 - [ ] Confirm a plain install brings `tif1-native` 0.4.0 and `json_utils.native_columnar_decoder_available()` is true

@@ -7,11 +7,14 @@ The project uses semantic versioning. Release dates are listed in `YYYY-MM-DD` f
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
 ### Summary
 
-This round makes the first download of a session faster. Most of the gain needs
-new data files, which the data repositories do not publish yet. tif1 uses them
-by itself for each season that has them. Until then the files of today answer.
+This round makes the first download of a session faster. Most of the gain comes
+from new data files, which the data repositories have for the seasons 2018 to
+2026. tif1 uses them by itself, and the values are the same as before. A file that
+is missing or refused is read from the next CDN or from the files of before.
 
 Measured on the 2025 Bahrain race with an empty cache and a fast connection:
 
@@ -19,7 +22,7 @@ Measured on the 2025 Bahrain race with an empty cache and a fast connection:
   1.3 s instead of 4.4 s on pandas and 4.7 s on polars. On a slow connection
   (8 MB/s) it takes about 2 s instead of 10 s. The download is about 6 MB instead of
   71 MB.
-- With today's files, a script that reads four drivers takes about 4% less time,
+- With the files of before, a script that reads four drivers takes about 4% less time,
   and one that reads the whole race on polars 4 to 12% less. Shorter scripts take
   the same time.
 
@@ -44,6 +47,7 @@ Measured on the 2025 Bahrain race with an empty cache and a fast connection:
 
 ### Changed
 
+- tif1 requires `tif1-native` 0.4.0, which reads the new telemetry files.
 - The first read of a driver's telemetry, or of a whole race, builds the lap
   frames from one table per driver instead of one frame at a time. The 1,128
   laps of a race take about 100 ms instead of 300 ms on pandas. On polars it is
