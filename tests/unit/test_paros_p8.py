@@ -477,6 +477,22 @@ def test_a_file_that_fails_its_check_is_not_written(tool, tmp_path, monkeypatch,
 
 
 @_native
+def test_a_short_lap_with_nine_accelerations_passes_the_check(tool, tmp_path, capsys):
+    """2026: laps of under nine samples have nine ``acc_y`` and ``acc_z``, and no polars frame."""
+    repo = _repository(tmp_path)
+    path = repo / "Test Grand Prix" / "Race" / "VER" / "3_tel.json"
+    tel = orjson.loads(path.read_bytes())["tel"]
+    short = {key: value[:3] if isinstance(value, list) else value for key, value in tel.items()}
+    short["acc_y"] = short["acc_z"] = [0.0] * 9
+    path.write_bytes(orjson.dumps({"tel": short}))
+
+    assert tool.main(["--repo-dir", str(repo), "--verify"]) == 0
+    assert "ERROR" not in capsys.readouterr().err
+    assert len(list(repo.rglob("*.bin"))) == 8
+    _assert_decodes_to_the_json(repo)
+
+
+@_native
 def test_laps_that_left_the_source_write_no_file(tool, tmp_path, monkeypatch, capsys):
     repo = _repository(tmp_path, laps=3)
     read = tool._Source.read

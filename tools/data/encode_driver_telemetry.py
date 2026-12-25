@@ -278,6 +278,10 @@ def _verify_lap(
     got_pandas, got_polars = _frames(actual, driver, lap)
     want_pandas, want_polars = want
     pd.testing.assert_frame_equal(got_pandas, want_pandas, check_exact=True)
+    if got_polars is None and want_polars is None:
+        # No polars frame from the JSON either: a lap of under nine samples whose acc_y and acc_z
+        # are longer than the lap (the 2026 pipeline's smoothing). The channels above are equal.
+        return
     if not (
         isinstance(got_polars, pl.DataFrame)
         and isinstance(want_polars, pl.DataFrame)
