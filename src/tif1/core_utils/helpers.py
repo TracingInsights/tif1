@@ -2640,8 +2640,19 @@ def _driver_ahead_as_joined_laps(
     column = frame[_DRIVER_AHEAD_CHANNEL]
     if column.dtype == object:
         return frame
-    alone: set[tuple[str, int]] = set()
-    for driver, lap_num, payload in entries:
+    # The rows of the laps with nobody ahead. ``_merge_telemetry_payloads`` puts the laps one after
+    # the other, each as long as its longest channel, and leaves out a lap without rows.
+    alone: list[slice] = []
+    channel_types = _telemetry_channel_types()
+    start = 0
+    for _driver, _lap, payload in entries:
+        if not isinstance(payload, dict):
+            continue
+        rows = max((len(v) for v in payload.values() if isinstance(v, channel_types)), default=0)
+        if not rows:
+            continue
+        span = slice(start, start + rows)
+        start += rows
         for key, values in payload.items():
             if TELEMETRY_RENAME_MAP.get(key, key) != _DRIVER_AHEAD_CHANNEL:
                 continue
@@ -2652,14 +2663,12 @@ def _driver_ahead_as_joined_laps(
             else:
                 continue
             if nobody:
-                alone.add((driver, int(lap_num)))
-    if not alone:
+                alone.append(span)
+    if not alone or start != len(frame):
         return frame
     values = np.array(column.astype(object), dtype=object)
-    drivers = frame[COL_DRIVER].to_numpy(dtype=object)
-    laps = frame[COL_LAP_NUMBER].to_numpy(dtype="int64")
-    for driver, lap_num in alone:
-        values[(laps == lap_num) & (drivers == driver)] = None
+    for span in alone:
+        values[span] = None
     frame[_DRIVER_AHEAD_CHANNEL] = pd.Series(values, index=frame.index, dtype=object)
     return frame
 

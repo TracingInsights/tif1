@@ -269,7 +269,7 @@ class _CDN(c10.LocalCDN):
         return {
             "in_flight_max": peak,
             "serial_waves": waves,
-            "span_ms": round(1000 * (events[-1][1] - origin), 1),
+            "span_ms": round(1000 * (max(event[1] for event in events) - origin), 1),
             "rows": rows,
         }
 
@@ -451,7 +451,8 @@ def main() -> None:
     summary: dict[str, dict] = {}
     for workload in args.workloads.split(","):
         if args.probe:
-            env = _env(args.candidate_src, tempfile.mkdtemp(prefix="tif1-p9-probe-"), cert, {})
+            scratch = tempfile.mkdtemp(prefix="tif1-p9-probe-")
+            env = _env(args.candidate_src, scratch, cert, env_of(args.candidate_env))
             env["P9_PROBE"] = args.probe
             rec, _wall, err = _spawn(["run", workload, args.lib, base], env, workload)
             shutil.rmtree(env["TIF1_CACHE_DIR"], ignore_errors=True)

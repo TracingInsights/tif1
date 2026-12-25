@@ -266,9 +266,9 @@ def survey_session(year: int, gp: str, sessions: tuple[str, ...], work: Path) ->
 
 
 def _buffers_of(node: Any) -> list[list[Any]]:
-    """Every ``[dtype, offset, count]`` descriptor below ``node``."""
+    """Every ``[dtype, offset, count]`` (or ``[..., delta order]``) descriptor below ``node``."""
     if isinstance(node, list):
-        if len(node) == 3 and isinstance(node[0], str) and isinstance(node[1], int):
+        if len(node) in (3, 4) and isinstance(node[0], str) and isinstance(node[1], int):
             return [node]
         return []
     if isinstance(node, dict):
@@ -294,7 +294,7 @@ def analyse_file(blob: bytes) -> dict[str, Any]:
     def packed(descriptors: list[list[Any]]) -> int:
         raw = b"".join(
             bytes(buffers[offset : offset + count * np.dtype(dtype).itemsize])
-            for dtype, offset, count in descriptors
+            for dtype, offset, count, *_delta in descriptors
         )
         return len(compressor.compress(raw)) if raw else 0
 
@@ -607,7 +607,10 @@ def report(args: argparse.Namespace) -> int:
         wire = sum(u["wire_gzip"] for u in done)
         size = sum(u["file_bytes"] for u in done)
         failed = sum(sum(u["failed"].values()) for u in done)
-        bad = sum(len(u["bad"]) for u in record["drivers_done"].values())
+        bad = sum(len(u.get("bad", ())) for u in record["drivers_done"].values())
+        crashed = sorted(d for d, u in record["drivers_done"].items() if u.get("crash"))
+        if crashed:
+            print(f"crashed in {key}: {', '.join(crashed)}", file=sys.stderr)
         # Files a reader would ask for (a listed lap) that the encoder cannot write (no lap JSON).
         lost = 0
         for driver, unit in record["drivers_done"].items():

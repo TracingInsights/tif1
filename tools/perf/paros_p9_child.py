@@ -308,7 +308,15 @@ def _floor(workload: str, lib: str, base: str, plan_path: str) -> None:
     import importlib
     import threading
 
-    thread = threading.Thread(target=network)
+    failed: list[BaseException] = []
+
+    def guarded() -> None:
+        try:
+            network()
+        except BaseException as error:  # a thread keeps its failure to itself
+            failed.append(error)
+
+    thread = threading.Thread(target=guarded)
     thread.start()
     names = ["tif1", "polars"] if lib == "polars" else ["tif1", "pandas", "tif1.models"]
     names.append("tif1.core")
@@ -318,6 +326,8 @@ def _floor(workload: str, lib: str, base: str, plan_path: str) -> None:
         importlib.import_module(name)
     out["imports"] = round((time.perf_counter() - t_proc) * 1000, 1)
     thread.join()
+    if failed:
+        raise RuntimeError("the network half of the floor failed") from failed[0]
     out.update(net)
     out["in_process_total"] = round((time.perf_counter() - t_proc) * 1000, 2)
     out["requests"] = len(sizes)

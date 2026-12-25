@@ -560,10 +560,13 @@ def test_the_index_builder_lists_what_a_checkout_holds_completely(tmp_path, monk
     session("Race", BUNDLE_FILE, *laps, "VER/tel.v3.1.bin", "VER/tel.v3.11.bin")
     session("Qualifying", BUNDLE_FILE, *laps, "VER/tel.v3.1.bin")  # laps 11-20 lack their file
     session("Sprint", *laps, "VER/tel.v3.1.bin", "VER/tel.v3.11.bin", "HAM/7_tel.json")
+    session("Sprint Qualifying", "VER/1_tel.json", "VER/11_tel.json.gz", "VER/tel.v3.1.bin")
+    session("Practice 3", "VER/1_tel.json.gz", "VER/tel.v3.1.bin")
     session("Practice 1", "VER/tel.v3.1.bin")  # no lap file: nothing to announce
     session("Practice 2", *laps, "VER/tel.v3.1.bin", "VER/tel.v3.11.bin")
     assert module.build(tmp_path) == {
         "Test Grand Prix/Practice 2": [COLUMNAR_TELEMETRY],
+        "Test Grand Prix/Practice 3": [COLUMNAR_TELEMETRY],
         "Test Grand Prix/Qualifying": [SESSION_BUNDLE],
         "Test Grand Prix/Race": [SESSION_BUNDLE, COLUMNAR_TELEMETRY],
     }
@@ -588,6 +591,50 @@ def test_an_announcement_drops_the_verdicts_of_an_earlier_404():
     assert not cache.is_known_missing(bundle_key)
     assert not cache.is_known_missing(tel_key)
     assert cache.is_known_missing(other)
+
+
+def test_an_announcement_drops_the_verdicts_of_every_session_and_file_it_lists():
+    cache = get_cache()
+    file_key = f"{YEAR}/{GP}/{SESSION}/VER/tel.v3.11.bin"
+    sprint = f"{YEAR}/{GP}/Sprint/{BUNDLE_FILE}"
+    kept = [
+        f"{YEAR}/{GP}/Sprint/VER/tel.v3.1.bin",  # the sprint is announced with a bundle only
+        f"{YEAR}/{GP}/{SESSION}/weather.json",
+        f"{YEAR - 1}/{GP}/{SESSION}/{BUNDLE_FILE}",
+    ]
+    for key in (file_key, sprint, *kept):
+        cache.record_missing(key)
+    sprint_name = NAME.rsplit("/", 1)[0] + "/Sprint"
+    body = published_formats.encode_index({NAME: BOTH, sprint_name: [SESSION_BUNDLE]})
+    _answer(_plan()[1], 200, body)
+    assert not cache.is_known_missing(file_key)
+    assert not cache.is_known_missing(sprint)
+    assert all(cache.is_known_missing(key) for key in kept)
+
+
+def test_a_later_season_of_the_process_asks_for_its_index_once(automatic, monkeypatch):
+    monkeypatch.setitem(get_config()._config, "cdn_preconnect", True)
+    monkeypatch.setattr(core, "_preconnect_started", True)  # the wave was of another season
+    monkeypatch.setattr(core, "THREADS_AVAILABLE", True)
+    monkeypatch.setattr(first_wave, "start", lambda *_args, **_kwargs: pytest.fail("a wave"))
+    core.get_session(YEAR, "Bahrain Grand Prix", "Race", lib="pandas")
+    assert automatic == [INDEX_URL]
+    core.get_session(YEAR, "Bahrain Grand Prix", "Qualifying", lib="pandas")
+    assert automatic == [INDEX_URL]
+
+
+def test_a_prefetch_gives_the_answer_to_its_hook(server, monkeypatch):
+    monkeypatch.setattr(first_wave, "prefetch", _PREFETCH)
+    server.routes["drivers.json"] = (200, b"{}")
+    _wave()
+    answers: list[Any] = []
+    server.routes["later.json"] = (404, b"")
+    url = INDEX_URL.replace(INDEX_FILE, "later.json")
+    first_wave.prefetch(
+        [url], timeout=5, hooks={url: lambda status, body: answers.append((status, body))}
+    )
+    _wait(lambda: answers)
+    assert answers == [(404, None)]
 
 
 # -- the season lookahead ----------------------------------------------------------

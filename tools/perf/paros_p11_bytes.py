@@ -135,6 +135,11 @@ def decode_times(files: dict[str, bytes], reps: int) -> dict:
     from tif1.core_utils.json_utils import DictionaryChannel
 
     native = json_utils.NATIVE_TEL_DECODE_FILE
+    if native is not None and files:
+        try:
+            native(ct._decompress(next(iter(files.values()))), DictionaryChannel)
+        except ValueError:  # an older tif1-native: the column decoder, as decode_driver_file does
+            native = None
     frame = decode = 0.0
     per_file = []
     for blob in files.values():
@@ -149,7 +154,10 @@ def decode_times(files: dict[str, bytes], reps: int) -> dict:
                 ct.decode_driver_file(blob)
             t2 = time.perf_counter()
             best_frame = min(best_frame, t1 - t0)
-            best_decode = min(best_decode, t2 - t1)
+            whole = t2 - t1
+            if native is None:  # decode_driver_file unpacked the zstd frame again
+                whole = max(0.0, whole - (t1 - t0))
+            best_decode = min(best_decode, whole)
         frame += best_frame
         decode += best_decode
         per_file.append(best_frame + best_decode)

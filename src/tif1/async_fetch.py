@@ -1500,12 +1500,16 @@ def _start_wave_driver_files(
     from .config import get_config
 
     config = get_config()
-    if not requests or not _columnar_enabled(config, validate_payload, requests[0][:3]):
-        return
+    enabled: dict[tuple[int, str, str], bool] = {}  # a batch may span sessions
     started: set[tuple[Any, ...]] = set()
     for (year, gp, session, path), flag in zip(requests, wave_flags, strict=True):
         ref = telemetry_ref_from_path(path) if flag else None
         if ref is None:
+            continue
+        of = (year, gp, session)
+        if of not in enabled:
+            enabled[of] = _columnar_enabled(config, validate_payload, of)
+        if not enabled[of]:
             continue
         key = (year, gp, session, ref[0], columnar_chunk_first_lap(ref[1]))
         if key not in started:

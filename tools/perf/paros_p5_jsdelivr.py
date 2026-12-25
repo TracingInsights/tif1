@@ -33,6 +33,7 @@ AGENT = "python-http.client"
 def connect() -> tuple[http.client.HTTPSConnection, float, float]:
     """A connection with ALPN http/1.1, and the seconds for TCP and for TLS."""
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.set_alpn_protocols(["http/1.1"])
     t0 = time.perf_counter()
     raw = socket.create_connection((HOST, 443), timeout=20)

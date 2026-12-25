@@ -86,3 +86,12 @@ def test_a_read_without_load_has_the_dtypes_of_a_read_after_load(monkeypatch, al
     assert direct["Status"].dtype == object
     assert (direct["DriverAhead"].dtype == object) is alone
     pd.testing.assert_frame_equal(pd.DataFrame(direct), pd.DataFrame(loaded), check_exact=True)
+
+
+def test_a_lap_without_rows_has_no_say_in_the_dtype():
+    empty = {"time": [], "driver_ahead": [], "DriverAhead": []}
+    entries = [("VER", 1, empty), ("VER", 2, _payload(4, ["44"] * 4, native=False))]
+    built = _telemetry_frame_from_merged(_merge_telemetry_payloads(entries))
+    dtype = built["DriverAhead"].dtype
+    assert str(dtype) != "object"
+    assert _driver_ahead_as_joined_laps(built, entries)["DriverAhead"].dtype == dtype

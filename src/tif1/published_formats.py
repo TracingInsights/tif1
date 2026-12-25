@@ -79,6 +79,8 @@ _lock = threading.Lock()
 _years: dict[int, tuple[float, _Sessions | None]] = {}
 #: (gp, session) as tif1 spells them (URL-encoded or not) -> the index's key.
 _keys: dict[tuple[str, str], str] = {}
+#: Years whose index this process asked for, or did not need to.
+_asked: set[int] = set()
 
 renew_locks_after_fork(globals(), "_lock")
 
@@ -222,6 +224,7 @@ def first_wave_urls(
         for name, value in ((SESSION_BUNDLE, bundle), (COLUMNAR_TELEMETRY, columnar))
         if value is None
     }
+    _asked.add(year)
     if not wanted or not bool(config.get("cdn_first_wave", True)):
         return ([bundle_url] if bundle else files), None
     formats = COMPLETE_SEASONS.get(year, frozenset())
@@ -238,6 +241,24 @@ def first_wave_urls(
     timeout = max(1, config.get("timeout", 10))
     hook = partial(_on_index, year, gp, session, index_url, chained, timeout)
     return [*urls, index_url], {index_url: hook}
+
+
+def unasked(year: int) -> bool:
+    """Whether the year has an index this process did not look at yet."""
+    return year >= FIRST_INDEXED_SEASON and year not in _asked
+
+
+def ask(year: int, gp: str, session: str, source: Any, *, timeout: float) -> None:
+    """Ask for the year's index after the process's first wave (which was of another season).
+
+    At most once per year and process, on the wave's connections; nothing
+    when no wave ran. The answer serves the season's next requests.
+    """
+    from . import first_wave
+
+    _urls, hooks = first_wave_urls(year, gp, session, source, ())
+    if hooks:
+        first_wave.prefetch(list(hooks), timeout=timeout, hooks=hooks)
 
 
 def _on_index(
@@ -265,8 +286,8 @@ def _on_index(
     else:
         return  # no answer: nothing is announced, and the next cold session asks again
     formats = (sessions or {}).get(_session_key(gp, session), ())
-    if formats:
-        _forget_old_verdicts(year, gp, session, formats)
+    if sessions:
+        _forget_old_verdicts(year, sessions)
     if bundle_url is not None and SESSION_BUNDLE in formats:
         # Before the answer is published: a reader that sees the bundle
         # announced finds its download in a slot.
@@ -283,29 +304,33 @@ def _on_index(
         logger.debug("Formats index of %s not stored: %s", year, e)
 
 
-def _forget_old_verdicts(year: int, gp: str, session: str, formats: Iterable[str]) -> None:
-    """Drop the stored "missing" verdicts of the announced formats of the session.
+def _forget_old_verdicts(year: int, sessions: _Sessions) -> None:
+    """Drop the stored "missing" verdicts of every format the index announces.
 
     A verdict written before the files were published (a script with the option
     set to True, or an older tif1) would otherwise keep the reader off the files
-    for ``missing_payloads_ttl_days``.
+    for ``missing_payloads_ttl_days``. The columnar files have one verdict per
+    file and one per session (``async_fetch.COLUMNAR_SESSION_MARKER``).
     """
     from .core_utils.session_bundle import BUNDLE_FILE
 
-    keys = []
-    if SESSION_BUNDLE in formats:
-        keys.append(f"{year}/{gp}/{session}/{BUNDLE_FILE}")
-    if COLUMNAR_TELEMETRY in formats:
-        # async_fetch.COLUMNAR_SESSION_MARKER: the session-wide verdict of tel.v3.
-        keys.append(f"{year}/{gp}/{session}/{COLUMNAR_TELEMETRY}.session")
     try:
         cache = _cache()
-        if cache is not None:
-            for key in keys:
-                if cache.is_known_missing(key):
-                    cache.discard_missing(key)
-    except Exception as e:  # a closed cache: the verdict expires by itself
-        logger.debug("Missing verdicts of %s/%s/%s kept: %s", year, gp, session, e)
+        if cache is None:
+            return
+        for key in cache.known_missing_keys(f"{year}/"):
+            parts = key.split("/", 3)
+            if len(parts) != 4:
+                continue
+            _year, gp, session, path = parts
+            formats = sessions.get(_session_key(gp, session), ())
+            name = path.rsplit("/", 1)[-1]
+            if (SESSION_BUNDLE in formats and path == BUNDLE_FILE) or (
+                COLUMNAR_TELEMETRY in formats and name.startswith(f"{COLUMNAR_TELEMETRY}.")
+            ):
+                cache.discard_missing(key)
+    except Exception as e:  # a closed cache: the verdicts expire by themselves
+        logger.debug("Missing verdicts of %s kept: %s", year, e)
 
 
 def reset() -> None:
@@ -313,6 +338,7 @@ def reset() -> None:
     with _lock:
         _years.clear()
         _keys.clear()
+        _asked.clear()
 
 
 __all__ = [
@@ -320,9 +346,11 @@ __all__ = [
     "INDEX_FILE",
     "SESSION_BUNDLE",
     "announced",
+    "ask",
     "decode_index",
     "encode_index",
     "first_wave_urls",
     "reset",
     "switch",
+    "unasked",
 ]

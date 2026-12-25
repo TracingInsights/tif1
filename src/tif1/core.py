@@ -9156,12 +9156,18 @@ def _preconnect_cdn(
     if not THREADS_AVAILABLE:
         return None
     if (
-        _preconnect_started
-        or not bool(config.get("cdn_preconnect", True))
+        not bool(config.get("cdn_preconnect", True))
         or bool(config.get("offline_mode", False))
         or bool(config.get("ci_mode", False))
     ):
         return None
+    if _preconnect_started:
+        # The wave ran for an earlier session. A season it did not cover may still have an
+        # index of the new formats to ask for (Paros P7).
+        from . import published_formats
+
+        if not published_formats.unasked(year):
+            return None
     gp = _encode_url_component(gp_name)
     session = _session_folder(year, session_name)
     cache_probe: bool | None = None
@@ -9181,9 +9187,20 @@ def _preconnect_cdn(
         if warm:
             return cache_probe
     with _preconnect_lock:
-        if _preconnect_started:
-            return cache_probe
+        first = not _preconnect_started
         _preconnect_started = True
+    if not first:
+        try:
+            from . import published_formats
+
+            sources = get_cdn_manager().get_sources()
+            if sources and published_formats.unasked(year):
+                published_formats.ask(
+                    year, gp, session, sources[0], timeout=max(1, config.get("timeout", 10))
+                )
+        except Exception as e:  # best effort, never surfaces
+            logger.debug("Formats index of %s not asked for: %s", year, e)
+        return cache_probe
     try:
         sources = get_cdn_manager().get_sources()
         if sources:

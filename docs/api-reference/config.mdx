@@ -1043,7 +1043,7 @@ config.set("pool_connections", 1024)
 </ResponseField>
 
 <ResponseField name="telemetry_columnar" type="bool | None" default="None">
-  Read a driver's telemetry from columnar files when a cold load needs two or more laps of that driver. One file (`{driver}/tel.v3.{first}.bin`) holds ten laps. A file has the same values as the lap JSON files, bit for bit, in about 90% fewer bytes (a race: about 6 MB instead of 71 MB).
+  Read a driver's telemetry from columnar files when a cold load needs two or more laps of that driver. One file (`{driver}/tel.v3.{first}.bin`) holds ten laps. A file has the same values as the lap JSON files, bit for bit. It uses about 90% fewer bytes. A race is about 6 MB instead of 71 MB.
 
   - `None` (automatic): use the files of the sessions that have them. tif1 knows the seasons that are complete. From 2026 on, it reads a small list per season (`formats.v1.json`). Other sessions use the lap JSON and send no extra request.
   - `True`: always ask for the files first. A session without them costs one failed request.

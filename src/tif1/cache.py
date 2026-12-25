@@ -41,7 +41,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, unquote
 
-from .core_utils.constants import MAX_CACHE_SIZE, columnar_chunk_first_lap
+from .core_utils.constants import COLUMNAR_CHUNK_LAPS, MAX_CACHE_SIZE, columnar_chunk_first_lap
 from .core_utils.gc_control import suspend_gc as _suspend_gc
 from .core_utils.json_utils import (
     NATIVE_TELEMETRY_DECODER_AVAILABLE,
@@ -2745,6 +2745,12 @@ class Cache:
             return False
         return True
 
+    def known_missing_keys(self, prefix: str) -> list[str]:
+        """The keys with a missing-verdict that start with ``prefix``."""
+        if self.conn is None:
+            return []
+        return [key for key in tuple(self._load_missing_payloads()) if key.startswith(prefix)]
+
     def record_missing(self, key: str) -> None:
         """Persist an everywhere-missing (all-CDN 4xx) verdict for ``key``."""
         if self.conn is None or self.read_only:
@@ -3062,7 +3068,8 @@ class Cache:
         """A lap without a payload row, decoded from its stored columnar file (Paros P3).
 
         The file's other laps go to the parsed tier: a script that reads one
-        lap of a driver often reads a neighbour next. None without the row,
+        lap of a driver often reads a neighbour next. A lap with a row of its
+        own is left out, so its row answers whatever is read first. None without the row,
         when the row is damaged or when the file lacks the lap.
         """
         if self.conn is None:
@@ -3074,11 +3081,22 @@ class Cache:
                 "AND session = ? AND driver = ? AND first_lap = ?",
                 (year, gp, session, driver, first_lap),
             ).fetchone()
+            own = (
+                self.conn.execute(
+                    "SELECT lap FROM telemetry_cache WHERE year = ? AND gp = ? AND session = ? "
+                    "AND driver = ? AND lap BETWEEN ? AND ?",
+                    (year, gp, session, driver, first_lap, first_lap + COLUMNAR_CHUNK_LAPS - 1),
+                ).fetchall()
+                if row
+                else ()
+            )
         laps = _decode_telemetry_file(row[0]) if row else None
         if not laps:
             return None
+        with_row = {number for (number,) in own}
         for number, tel in laps.items():
-            self._parsed_telemetry_cache.set((year, gp, session, driver, number), tel)
+            if number not in with_row:
+                self._parsed_telemetry_cache.set((year, gp, session, driver, number), tel)
         logger.debug("Telemetry file hit: %s/%s/%s/%s/%s", year, gp, session, driver, lap)
         return laps.get(lap) or None
 

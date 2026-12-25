@@ -201,7 +201,12 @@ def take_status(url: str) -> tuple[int | None, bytes | None]:
     return slot.status, slot.body
 
 
-def prefetch(urls: list[str], *, timeout: float) -> list[str]:
+def prefetch(
+    urls: list[str],
+    *,
+    timeout: float,
+    hooks: dict[str, Callable[[int | None, bytes | None], None]] | None = None,
+) -> list[str]:
     """Fetch ``urls`` into slots over the wave's connections, one daemon thread each.
 
     Used by the session lookahead of a season loop (Corinth C1,
@@ -211,7 +216,8 @@ def prefetch(urls: list[str], *, timeout: float) -> list[str]:
     the first wave's, so a later load of those files takes them instead of
     requesting them. Only runs once a wave was started in this process (its
     client is reused; a request waits, bounded, while that client is still
-    being built). URLs that already have a slot are skipped. Never raises.
+    being built). URLs that already have a slot are skipped. ``hooks`` as in
+    :func:`start`. Never raises.
 
     Returns:
         The URLs that got a slot (``[]`` when no wave ran).
@@ -224,6 +230,8 @@ def prefetch(urls: list[str], *, timeout: float) -> list[str]:
         _slots.update(fresh)
     if not fresh:
         return []
+    if hooks:
+        _hooks.update((url, hooks[url]) for url, _slot in fresh if url in hooks)
     try:
         # One thread start on the caller's thread (each is a GIL handoff);
         # that thread starts the others.
@@ -247,6 +255,8 @@ def _run_prefetch(slots: list[tuple[str, _Slot]], timeout: float) -> None:
         _client_settled.wait(max(0.0, slots[0][1].deadline - time.monotonic()))
     client = _client
     if client is None:
+        for url, _slot in slots:
+            _hooks.pop(url, None)
         _release(slots)
         return
     for index, (url, slot) in enumerate(slots[1:], 1):

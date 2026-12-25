@@ -137,7 +137,9 @@ def test_every_part_is_chosen_and_decodes_exactly(monkeypatch):
 def test_three_decoders_agree(monkeypatch):
     laps = _laps()
     blob = ct.encode_driver_file(laps, level=3)
-    native = ct.decode_driver_file(blob)
+    decode = json_utils.NATIVE_TEL_DECODE_FILE  # directly: decode_driver_file has a fallback
+    assert decode is not None
+    native = decode(ct._decompress(blob), json_utils.DictionaryChannel)
     with monkeypatch.context() as patch:
         patch.setattr(json_utils, "NATIVE_TEL_DECODE_FILE", None)
         columns = ct.decode_driver_file(blob)

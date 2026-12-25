@@ -51,21 +51,26 @@ def main() -> None:
     source.close()
 
     from tif1.cache import Cache
+    from tif1.core_utils.columnar_telemetry import decode_driver_file
 
     Cache(out).close()  # creates the telemetry_files table
     files, _ = pickle.loads(Path(args.files).read_bytes())
     gp = quote(GP, safe="")
     marker = f"{GP}/{SESSION}/"
     bodies = []
+    held: dict[tuple[str, int], list[int]] = {}
     for path, body in files.items():
         if "/tel.v3." not in path or marker not in path:
             continue
         driver, name = path.rsplit("/", 2)[-2:]
-        bodies.append((YEAR, gp, SESSION, driver, int(name.split(".")[2]), body))
+        first = int(name.split(".")[2])
+        bodies.append((YEAR, gp, SESSION, driver, first, body))
+        held[driver, first] = list(decode_driver_file(body))
     key = (YEAR, gp, SESSION)
     stored: set[tuple[str, int]] = set()
     for _, _, _, driver, first, _ in bodies:
-        stored.update((driver, lap) for lap in range(first, first + 10))
+        # A file can lack laps of its ten: only the ones it holds lose their row.
+        stored.update((driver, lap) for lap in held[driver, first])
     rows = target.execute(
         "SELECT driver, lap FROM telemetry_cache WHERE year = ? AND gp = ? AND session = ?", key
     ).fetchall()

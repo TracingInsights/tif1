@@ -136,7 +136,10 @@ def main() -> None:
         results: dict[str, dict] = {}
 
         def run(name: str, target: str, into: dict[str, dict] = results) -> None:
-            into[name] = _fresh(context, target)
+            try:
+                into[name] = _fresh(context, target)
+            except Exception as error:  # a thread keeps its failure to itself
+                into[name] = {"error": f"{type(error).__name__}: {error}"}
 
         threads = [
             threading.Thread(target=run, args=("existing", existing)),
@@ -154,7 +157,9 @@ def main() -> None:
         print(
             f"side by side {round_}: "
             + "  ".join(
-                f"{name} {r['status']} {r['bytes']} B connect {r['connect_ms']} + {r['ms']} ms"
+                f"{name} {r['error']}"
+                if "error" in r
+                else f"{name} {r['status']} {r['bytes']} B connect {r['connect_ms']} + {r['ms']} ms"
                 for name, r in results.items()
                 if isinstance(r, dict)
             ),

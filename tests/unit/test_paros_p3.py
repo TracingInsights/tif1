@@ -265,3 +265,32 @@ def test_keep_lap_rows_writes_rows_for_laps_only_a_file_holds(monkeypatch):
         _same_row_values("VER", lap, later.get_telemetry_row(YEAR, GP, SESSION, "VER", lap))
     assert later.get_telemetry_row(YEAR, GP, SESSION, "VER", 4) is None
     _assert_same_tel(_expected("VER", 4), later.get_telemetry(YEAR, GP, SESSION, "VER", 4))
+
+
+def test_a_laps_own_row_wins_after_a_neighbour_was_read_from_the_file(monkeypatch):
+    stub = _Stub(monkeypatch, files=_files_for("VER", range(1, 4)))
+    stub.fetch([("VER", lap) for lap in (1, 2, 3)], write_cache=True)
+    row = {"time": [0.0, 1.0], "speed": [1.0, 2.0], "dataKey": "a row of its own"}
+    cache_module.get_cache().set_telemetry(YEAR, GP, SESSION, "VER", 2, row)
+    cache = _next_process()
+    _assert_same_tel(_expected("VER", 1), cache.get_telemetry(YEAR, GP, SESSION, "VER", 1))
+    assert cache.get_telemetry(YEAR, GP, SESSION, "VER", 2)["dataKey"] == row["dataKey"]
+
+
+def test_a_batch_starts_the_files_of_the_published_sessions_only(monkeypatch):
+    started: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        async_fetch, "_columnar_enabled", lambda _config, _validate, of: of[2] == "Race"
+    )
+    monkeypatch.setattr(
+        async_fetch,
+        "_driver_file_future",
+        lambda _year, _gp, session, _driver, lap, **_kwargs: started.append((session, lap)),
+    )
+    requests = [
+        (YEAR, GP, session, f"VER/{lap}_tel.json")
+        for session in ("Qualifying", "Race")
+        for lap in (1, 2)
+    ]
+    async_fetch._start_wave_driver_files(requests, [True] * 4, True, False)
+    assert started == [("Race", 1)]

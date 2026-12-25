@@ -459,6 +459,8 @@ def session_files(cache: str) -> tuple[dict[str, bytes], set[str]]:
 
 
 def run_tif1(args: argparse.Namespace) -> dict:
+    from tif1.core_utils.constants import COLUMNAR_FORMAT_VERSION
+
     variants = pickle.loads((Path(args.files) / f"files_{SESSION}.pkl").read_bytes())
     files, gz = session_files(args.cache)
     server = ModelCDN(dict(files), gz)
@@ -476,10 +478,11 @@ def run_tif1(args: argparse.Namespace) -> dict:
                 for workload in workloads:
                     for variant in order:
                         served = dict(files)
+                        version = COLUMNAR_FORMAT_VERSION  # the name this tree's reader asks for
                         for name, body in variants[variant].items():
                             driver, first = name.split("/")
                             served[
-                                f"{PREFIX}{YEAR}@main/{GP}/{SESSION}/{driver}/tel.v2.{first}.bin"
+                                f"{PREFIX}{YEAR}@main/{GP}/{SESSION}/{driver}/tel.v{version}.{first}.bin"
                             ] = body
                         server.files = served
                         server.requests = {}

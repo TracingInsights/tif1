@@ -477,6 +477,19 @@ def test_a_file_that_fails_its_check_is_not_written(tool, tmp_path, monkeypatch,
 
 
 @_native
+def test_laps_that_left_the_source_write_no_file(tool, tmp_path, monkeypatch, capsys):
+    repo = _repository(tmp_path, laps=3)
+    read = tool._Source.read
+    monkeypatch.setattr(
+        tool._Source,
+        "read",
+        lambda self, laps: {k: v for k, v in read(self, laps).items() if k != 2},
+    )
+    assert tool.main(["--repo-dir", str(repo)]) == 1
+    assert "laps [2] are gone" in capsys.readouterr().err
+    assert not list(repo.rglob("*.bin"))
+
+
 def test_file_laps_reads_the_header(tool):
     blob = ct.encode_driver_file({lap: _lap(lap, 20) for lap in (21, 22, 25)}, level=3)
     assert tool.file_laps(blob) == [21, 22, 25]

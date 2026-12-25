@@ -222,8 +222,8 @@ def _child(lib: str, session_name: str, isolation: bool, laps: int, driver: str)
             out["rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
     out["frames"] = len(frames)
     out["concat_ms"] = _concat_ms(tels)
-    out["encode_ms"] = _encode_ms(frames)
-    if lib == "pandas":
+    if lib == "pandas":  # the row encoder and the fingerprints know pandas frames only
+        out["encode_ms"] = _encode_ms(frames)
         out["digest"], out["rows_digest"], out["rows_bytes"] = _fingerprint(session, frames)
         if isolation:
             out["isolated"] = _isolated(session, tels, frames)
@@ -274,6 +274,7 @@ def main() -> None:
                 "concat_ms",
                 "encode_ms",
             )
+            if key in records[0]
         }
         counts = ("laps", "frames", "arrays", "missing", "isolated")
         summary[arm] = medians | {key: records[0].get(key) for key in counts}
@@ -283,7 +284,7 @@ def main() -> None:
         for key in ("first_ms", "second_ms"):
             won = sum(b[key] < a[key] for a, b in zip(control, candidate, strict=True))
             summary[f"{key}_pairs_won"] = f"{won}/{args.reps}"
-        for key in ("digest", "rows_digest", "rows_bytes"):
+        for key in ("digest", "rows_digest", "rows_bytes") if args.lib == "pandas" else ():
             seen = [{r.get(key) for r in records} for records in (control, candidate)]
             summary[f"{key}_equal"] = seen[0] == seen[1]
             summary[f"{key}_stable"] = len(seen[1]) == 1

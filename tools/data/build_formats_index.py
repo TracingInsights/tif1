@@ -4,7 +4,7 @@ The index tells tif1 which sessions have the new files (``tif1.published_formats
 (a folder ``{gp}/{session}`` with a ``drivers.json``) is listed with
 
 - ``session.v1`` when it holds ``session.v1.bin``;
-- ``tel.v3`` when every lap file ``{driver}/{lap}_tel.json`` of the session has its columnar file
+- ``tel.v3`` when every lap file ``{driver}/{lap}_tel.json[.gz]`` of the session has its columnar file
   ``{driver}/tel.v3.{first}.bin``, and the session has at least one lap file.
 
 A session with neither is left out. Run it in the data pipeline after the encoders, and commit the
@@ -49,9 +49,9 @@ def session_formats(folder: Path) -> list[str]:
     complete = True
     for driver in sorted(p for p in folder.iterdir() if p.is_dir()):
         names = {p.name for p in driver.iterdir()}
-        for name in names:
-            number = name.removesuffix(LAP_SUFFIX)
-            if name.endswith(LAP_SUFFIX) and number.isdigit():
+        for lap_file in {name.removesuffix(".gz") for name in names}:
+            number = lap_file.removesuffix(LAP_SUFFIX)
+            if lap_file.endswith(LAP_SUFFIX) and number.isdigit():
                 laps += 1
                 first = columnar_chunk_first_lap(int(number))
                 if columnar_file_path(driver.name, first).rsplit("/", 1)[-1] not in names:

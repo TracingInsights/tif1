@@ -378,6 +378,8 @@ def encode_driver(job: DriverJob) -> DriverResult:
                     result.file_bytes += len(existing)
                     continue
             raws = source.read(laps)
+            if raws.keys() != set(laps):  # the cache was cleared meanwhile
+                raise ValueError(f"laps {sorted(set(laps) - raws.keys())} are gone from the source")
             tels = {lap: _tel_of(raw) for lap, raw in raws.items()}
             neighbours = _neighbour_tels(source, border)
             blob = encode_driver_file(tels, level=job.level, neighbours=neighbours)
