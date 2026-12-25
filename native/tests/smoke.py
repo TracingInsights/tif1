@@ -4,15 +4,22 @@ Run by ``.github/workflows/native.yml`` on every built wheel: the decoder
 types the channels, dictionary-encodes ``DriverAhead``, keeps the 0.1 list
 shape without ``dict_channels``, and decodes from several threads (a
 free-threaded interpreter must keep the GIL disabled after the import); the
-liblz4 frame decoder decodes a linked frame into a caller-owned buffer.
+liblz4 frame decoder decodes a linked frame into a caller-owned buffer; and the
+columnar telemetry decoder gives every channel of three real laps bit for bit
+(``make_tel_fixture.py`` writes the two fixture files).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import lzma
 import sys
 import sysconfig
 import threading
 import warnings
+from pathlib import Path
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -30,6 +37,59 @@ LZ4_CONTENT = b"abcdabcdabcdabcdXXXXX" + b"abcdabcdabcdYYYYY"
 _LZ4_BLOCKS = bytes.fromhex("0d000000486162636404005058585858580900000008150050595959595900000000")
 LZ4_FRAME_SIZED = bytes.fromhex("04224d1848402600000000000000" + "3f") + _LZ4_BLOCKS
 LZ4_FRAME_UNSIZED = bytes.fromhex("04224d184040" + "c0") + _LZ4_BLOCKS
+
+FIXTURE = Path(__file__).with_name("tel_v3")
+TEL_KERNELS = ("accx", "ahead", "apply", "decode_file", "integ", "interp", "lateral", "spline")
+
+
+class Codes(NamedTuple):
+    """What tif1 passes as ``dict_factory``: int32 codes into a category list."""
+
+    codes: Any
+    categories: list[str]
+
+
+def checksums(laps: dict[int, dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Lap -> channel -> dtype, length and SHA-256 of the values (any NaN counts as the same)."""
+    out: dict[str, dict[str, str]] = {}
+    for lap, tel in laps.items():
+        sums = out[str(int(lap))] = {}
+        for channel, value in tel.items():
+            if isinstance(value, np.ndarray):
+                array, extra = value, ""
+            elif hasattr(value, "codes"):
+                array, extra = np.asarray(value.codes), json.dumps(list(value.categories))
+            else:
+                sums[channel] = json.dumps(value)
+                continue
+            if array.dtype.kind == "f":
+                array = np.where(np.isnan(array), np.nan, array)
+            digest = hashlib.sha256(array.astype(array.dtype.newbyteorder("<")).tobytes())
+            digest.update(extra.encode())
+            sums[channel] = f"{array.dtype.name} {array.size} {digest.hexdigest()}"
+    return out
+
+
+def check_columnar_telemetry() -> None:
+    missing = [name for name in TEL_KERNELS if not hasattr(tif1_native, f"tel_{name}")]
+    assert not missing, f"the wheel lacks tel_* functions: {missing}"
+    body = lzma.decompress(FIXTURE.with_suffix(".body.xz").read_bytes())
+    expected = json.loads(FIXTURE.with_suffix(".json").read_text(encoding="utf-8"))
+    decoded = checksums(tif1_native.tel_decode_file(body, Codes))
+    wrong = [
+        f"lap {lap} {channel}"
+        for lap, sums in expected.items()
+        for channel, digest in sums.items()
+        if decoded.get(lap, {}).get(channel) != digest
+    ]
+    assert not wrong, f"decoded values differ from the lap JSON: {wrong}"
+    assert {k: list(v) for k, v in decoded.items()} == {k: list(v) for k, v in expected.items()}
+    try:
+        tif1_native.tel_decode_file(body[: len(body) // 2], Codes)
+    except ValueError:
+        pass
+    else:  # pragma: no cover - contract violation
+        raise AssertionError("a truncated file must raise ValueError")
 
 
 def main() -> None:
@@ -76,6 +136,8 @@ def main() -> None:
         pass
     else:  # pragma: no cover - contract violation
         raise AssertionError("a too-small destination must raise ValueError")
+
+    check_columnar_telemetry()
 
     free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     if free_threaded:

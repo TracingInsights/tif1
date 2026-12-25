@@ -78,6 +78,12 @@ dispatch only:
   Windows x64 and arm64, plus an sdist for other platforms (needs Rust and a
   C compiler).
 
+Every wheel then runs `tests/smoke.py`, which also decodes three real laps from
+a columnar file body (`tests/tel_v3.body.xz`) and compares each channel bit for
+bit with checksums of the lap JSON (`tests/tel_v3.json`).
+`PYTHONPATH=src python native/tests/make_tel_fixture.py` writes both files; run
+it again when the format version changes.
+
 GitHub's macOS runners are short of capacity: a job that gets no machine in
 15 minutes is cancelled. Run it again with `gh run rerun <run-id> --failed`.
 The upload starts only after every platform passed.
