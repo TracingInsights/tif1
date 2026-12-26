@@ -83,6 +83,8 @@ Each docstring has the usage and the pitfalls. Reports: `.agents/perf-paros/` (l
   `paros_p4_link_probe.py`, `paros_p5_jsdelivr.py`: transfers from the real CDN.
 - `paros_real_cdn.py`: cold runs on the real CDNs once a season is published: the JSON files, the new files,
   and the new files from Hugging Face alone, with a comparison of the values.
+- `second_backend_ab.py`: two installed releases take turns: polars right after pandas in one process, after a
+  pause, and in a new process. It uses the real CDNs, so judge by several rounds: a single run was once 3 s off.
 - `paros_p1_cold_parity.py`, `paros_p2_parity.py`: a cold run and the next process, two trees.
   `paros_p1_frames.py`, `paros_p2_probe.py`: the frame builds alone. `paros_dtype_cold_warm.py`: dtypes of a first
   read against the cache. `paros_frame_columns.py`: which columns of two dumped frames differ.
