@@ -2595,21 +2595,21 @@ dev = [{ name = "pip-audit", specifier = ">=2.10.1,<3" }]
 
 [[package]]
 name = "tif1-native"
-version = "0.4.0"
+version = "0.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/eb/ad/501be4bc45ffe1e55c1f9d58de49dd7c4e355fff936fa09b61f730cc4d1e/tif1_native-0.4.0.tar.gz", hash = "sha256:a2bcbae6e4d0674b3bb66e929879ef9af35919281ab4eaad9736f1fcde0a3f1e", size = 62936, upload-time = "2026-12-25T11:45:05.778Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ca/19/652431a19bf8d0511ed2587383e079ff86d0051fe1b9385cf055884fa5ee/tif1_native-0.4.1.tar.gz", hash = "sha256:732ddc194d238049e29448bad4c2e521070bc0d45cf149e28c8b62ee1ce5ebfe", size = 67371, upload-time = "2026-12-26T09:46:27.114Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e1/89/d9e8840aa356e17658cf8ee7be2ea636dfe785a96f872a350f71ff135f5d/tif1_native-0.4.0-cp311-abi3-macosx_10_12_universal2.macosx_10_12_x86_64.macosx_11_0_arm64.whl", hash = "sha256:b79157702220d1df1e9692aa4993baea0eea611d3942ec02d7d14ee1e34d8d95", size = 709311, upload-time = "2026-12-25T11:44:58.687Z" },
-    { url = "https://files.pythonhosted.org/packages/df/9f/bab52c69e4154eb64f9a4583ac65dc4e3ac5269778104820c0f3ccd91a76/tif1_native-0.4.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:684e39a9a8d28c6d6d5d0b91417bcb9d25fa209796e2b2a3ebce7a97ce775bc5", size = 372184, upload-time = "2026-12-25T11:44:59.656Z" },
-    { url = "https://files.pythonhosted.org/packages/bf/ad/253b2708caf619633fa4b238fcd0548b8c0c2b603257b44ee097030b23e6/tif1_native-0.4.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:1c4d1c14e597f97d25c04875f43e408c7264e91381af781e9e4d512f42cd72cf", size = 382486, upload-time = "2026-12-25T11:45:00.725Z" },
-    { url = "https://files.pythonhosted.org/packages/ee/46/d001ff5c5c8b1a06f7458ef41e65adc590a9846f3d8a3855762e018481a6/tif1_native-0.4.0-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:cece838b6f507bba879248bce8fe1e84919b02d17ca6cfc537bcdeb40bc16908", size = 548140, upload-time = "2026-12-25T11:45:02.016Z" },
-    { url = "https://files.pythonhosted.org/packages/69/c5/69237e86733e17c35b3f5405c7ced9bb5d46c9ca095e0fd8f9c82d904971/tif1_native-0.4.0-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:c5d4384cd2e2e261f8d23c8eba8f84d9e8cda68bf76643e1dbfbc768cf224170", size = 593558, upload-time = "2026-12-25T11:45:02.948Z" },
-    { url = "https://files.pythonhosted.org/packages/f7/8e/63ee9784cc82f08832e0a4adca18cc665a048a812f8110959fda324999eb/tif1_native-0.4.0-cp311-abi3-win_amd64.whl", hash = "sha256:71cbc1539e684faf84a9ca2b331b20fbf1a480445e3fdcc5a280b3552d6f7936", size = 273286, upload-time = "2026-12-25T11:45:03.913Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/92/158a6356067c42500146da6b0b6d72f6a47e0165c7387bb4d5a50485c762/tif1_native-0.4.0-cp311-abi3-win_arm64.whl", hash = "sha256:8d87cd8de9bcac9af21cbd749a0e93e76dce447316c572f8c2837db2d8b10bce", size = 256863, upload-time = "2026-12-25T11:45:04.894Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/3e/d0355e595be1e5da887eb822ed51de6fb51a56ab3db87d3417da85f781cd/tif1_native-0.4.1-cp311-abi3-macosx_10_12_universal2.macosx_10_12_x86_64.macosx_11_0_arm64.whl", hash = "sha256:bd55d6adecff57b1a70c3259df10f59060eda4d8a3704dd5009d04742b699e8c", size = 714074, upload-time = "2026-12-26T09:46:18.28Z" },
+    { url = "https://files.pythonhosted.org/packages/60/02/3aed3917fca311a6376e3ffe954e5b1db05e6df9a94d8a5366b3fd8b824c/tif1_native-0.4.1-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:514e489bff14180a7cb7717175215a4d18152c871dacf792bf204f063a706228", size = 374934, upload-time = "2026-12-26T09:46:19.572Z" },
+    { url = "https://files.pythonhosted.org/packages/90/2a/272096b5e696cb4d9fbec8fd4ccd8653631ebd2cd2e20ee0c617bc134f28/tif1_native-0.4.1-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:39deb6eb6f314b9ff2f45f5b04c38c84394535c7e36b057ae2441535e06cfb32", size = 384738, upload-time = "2026-12-26T09:46:21.037Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/ff/d2fe589f137eec6e84d5c90202fe344be0f8e4c04f6211abe98bce443066/tif1_native-0.4.1-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:74d0b9a626808bd7440f09520b013aa44db5dee0a82f624d81907ef4a871d3dd", size = 550420, upload-time = "2026-12-26T09:46:22.044Z" },
+    { url = "https://files.pythonhosted.org/packages/86/3e/e854d5d14cfc0d02d4897a29ec2fc6e4969526f39588c04981e556708fb2/tif1_native-0.4.1-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:249b4ae7730c858b567a3513e65380838cf2984d60fabdb1d6cc208bac0d7305", size = 595802, upload-time = "2026-12-26T09:46:23.467Z" },
+    { url = "https://files.pythonhosted.org/packages/de/c1/eb51a7b5cda676339bae2bfe00ab930fc8bb4a1214c80e70e1330bb9a484/tif1_native-0.4.1-cp311-abi3-win_amd64.whl", hash = "sha256:39f315e2b7f634f197e61b708b040b9433aaa1d51865446143c471cc280c3a71", size = 275316, upload-time = "2026-12-26T09:46:25.238Z" },
+    { url = "https://files.pythonhosted.org/packages/41/68/138193862f11abba4a2994475f984ad32b8410f4eea9dc595a8dff4dd7f5/tif1_native-0.4.1-cp311-abi3-win_arm64.whl", hash = "sha256:8afb9a735fa8769ec52bacfa32b4d3d1d52d8303fe525f7e7a15f5854cd8b8b6", size = 259020, upload-time = "2026-12-26T09:46:26.249Z" },
 ]
 
 [[package]]

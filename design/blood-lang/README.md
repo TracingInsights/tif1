@@ -39,7 +39,7 @@ Look again when Blood has a stable release and a musl shared library. Speed alon
 
 ## What the trial found for the Rust crate
 
-Done in `tif1-native` 0.4.1 (`native/`, not published yet). Whole 2025 Bahrain race, one thread, median of 15 rounds,
+Done in `tif1-native` 0.4.1 (`native/`, on PyPI since 26 December 2026). Whole 2025 Bahrain race, one thread, median of 15 rounds,
 published 0.4.0 against the new build in one process (`tools/perf/native_ab.py`); the same build timed twice differs by up to 0.5%:
 
 | Change | Before | After | Kept |

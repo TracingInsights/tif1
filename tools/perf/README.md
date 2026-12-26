@@ -87,6 +87,8 @@ Each docstring has the usage and the pitfalls. Reports: `.agents/perf-paros/` (l
   Rust stays. Result: `design/blood-lang/README.md`; each folder has its own README. Sandbox only.
 - `native_ab.py`: two builds of `tif1-native` in one process: equal answers on real and broken input, and their times.
   Run it before a release of `native/`.
+- `pypi_check.py`: after a release, three real sessions with the tif1 and `tif1-native` installed from PyPI: the same
+  counts on pandas and polars.
 - `second_backend_ab.py`: two installed releases take turns: polars right after pandas in one process, after a
   pause, and in a new process. It uses the real CDNs, so judge by several rounds: a single run was once 3 s off.
 - `paros_p1_cold_parity.py`, `paros_p2_parity.py`: a cold run and the next process, two trees.
