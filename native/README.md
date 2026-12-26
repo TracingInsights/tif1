@@ -51,6 +51,16 @@ to wrong values without an error: build it again from this tree (the
 column-by-column decoder needs no new kernel: it runs `tel_spline` on laps
 grown by their pad rows).
 
+0.4.1 returns the same values and is faster. `decode_telemetry` reads the
+numbers of a lap JSON in one pass (`src/number.rs`, integer arithmetic only, so
+it is the same code on every CPU) and leaves unusual tokens to `fast-float2`.
+The spline of `tel_spline` and `tel_decode_file` solves its equations in one
+vector instead of three; the arrays of the caller are not changed. Two faults are fixed: `decode_telemetry` raises `ValueError` for objects nested
+more than 64 deep (it ran out of stack and ended the process), and
+`lz4_frame_decompress_into` no longer changes a byte behind the content of a
+frame without a content size. `tools/perf/native_ab.py` compares two builds:
+equal answers on real and broken input, and their times.
+
 `TIF1_DISABLE_NATIVE=1` makes tif1 ignore an installed extension.
 
 ## Build locally

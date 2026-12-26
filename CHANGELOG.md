@@ -7,6 +7,24 @@ The project uses semantic versioning. Release dates are listed in `YYYY-MM-DD` f
 
 ## [Unreleased]
 
+### Changed
+
+- `tif1-native` 0.4.1 reads the numbers of a lap JSON file in one pass. The
+  1,128 laps of a race decode in 175 ms instead of 259 ms on one thread and take
+  110 MB of memory instead of 143 MB. The new telemetry files decode about 3%
+  faster. The values are the same, bit for bit. The time of a whole script hardly
+  changes, because the decoder runs beside the download.
+
+### Fixed
+
+- `tif1-native` 0.4.1: a lap JSON file with objects nested very deep (100,000
+  levels) no longer ends the process. The decoder refuses more than 64 levels
+  and tif1 reads the file with its JSON library, which raises an error when it
+  is too deep.
+- `tif1-native` 0.4.1: `lz4_frame_decompress_into` no longer changes a byte
+  behind the content of a frame without a content size. tif1 does not use this
+  function.
+
 ## [0.13.0] - 2026-12-25
 
 ### Summary

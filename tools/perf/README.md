@@ -83,6 +83,10 @@ Each docstring has the usage and the pitfalls. Reports: `.agents/perf-paros/` (l
   `paros_p4_link_probe.py`, `paros_p5_jsdelivr.py`: transfers from the real CDN.
 - `paros_real_cdn.py`: cold runs on the real CDNs once a season is published: the JSON files, the new files,
   and the new files from Hugging Face alone, with a comparison of the values.
+- `blood/`: the native code of `tif1-native` ported to the Blood language and compared with Rust (26 December 2026).
+  Rust stays. Result: `design/blood-lang/README.md`; each folder has its own README. Sandbox only.
+- `native_ab.py`: two builds of `tif1-native` in one process: equal answers on real and broken input, and their times.
+  Run it before a release of `native/`.
 - `second_backend_ab.py`: two installed releases take turns: polars right after pandas in one process, after a
   pause, and in a new process. It uses the real CDNs, so judge by several rounds: a single run was once 3 s off.
 - `paros_p1_cold_parity.py`, `paros_p2_parity.py`: a cold run and the next process, two trees.

@@ -1,0 +1,229 @@
+/// The same output through the standard library's streaming reader, `std.json.Pull`. It checks
+/// RFC 8259, so it refuses inputs that the shipped parser takes (leading zeros, `1.`, control
+/// characters in strings, `1e400` after a float) and takes surrogate pairs, which the shipped parser
+/// refuses.
+namespace lapjson
+
+/// The next string, copied into the free part of `text`.
+@inline(always) @overflow(wrap)
+fn pull_text(
+    mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut text: [u8], nt: u64,
+) -> Text fails { std.json.Bad } {
+    let raw = p.read_str_bytes(mut scratch)?
+    let len = raw.len()
+    copy(raw, mut text, nt)
+    Text { escaped: true, from: nt, to: nt + len, end: 0 }
+}
+
+@inline(always)
+fn is_int_token(token: [u8]) -> bool {
+    for b in token {
+        if b == '.' || b == 'e' || b == 'E' { return false }
+    }
+    true
+}
+
+@inline(never) @overflow(wrap)
+fn pull_array(
+    src: [u8], mut p: std.json.Pull, mut scratch: std.bytes.Bytes, numeric: bool, encode: bool,
+    mut ints: [i64], mut floats: [f64], mut codes: [i32], mut strs: [i64], mut text: [u8], mut cur: Cur,
+) -> Cells fails { Bad, std.json.Bad } {
+    let i0 = cur.ni
+    let f0 = cur.nf
+    let c0 = cur.nc
+    let s0 = cur.ns
+    let count: u64 = 0
+    let mode: u64 = 0
+    let numeric_seen = false
+    let last: i32 = -1
+    let index: Map<Vec<u8>, i32> = Map.new()
+    p.enter_array()?
+    while true {
+        let next = p.next_elem_kind()?
+        let .Some(kind) = next else { break }
+        if kind is .Number {
+            numeric_seen = true
+            if mode == 1 {
+                floats[f0 + count] = p.read_f64()?
+            } else if mode == 0 {
+                let token = p.read_raw()?
+                let (fits, value) = if is_int_token(token) { int_value(token) } else { (false, 0i64) }
+                if fits {
+                    ints[i0 + count] = value
+                } else {
+                    widen(ints, i0, mut floats, f0, count)
+                    mode = 1
+                    floats[f0 + count] = float(token)?
+                }
+            } else {
+                fail Bad { at: count }
+            }
+        } else if kind is .Str {
+            let t = pull_text(mut p, mut scratch, mut text, cur.nt)?
+            if mode == 2 && encode {
+                if last < 0i32 || !is_category(src, t, text, strs, s0 + last.to_u64()) {
+                    last = category(src, t, s0, mut index, mut text, mut strs, mut cur)?
+                }
+                codes[c0 + count] = last
+            } else if mode == 2 {
+                let from = cur.nt
+                let len = keep(src, t, mut text, mut cur)?
+                push_str(mut strs, mut cur, from.to_i64(), len)
+            } else if same(text[t.from..t.to], NONE) {
+                if mode == 0 {
+                    widen(ints, i0, mut floats, f0, count)
+                    mode = 1
+                }
+                if !numeric_seen { codes[c0 + count] = -2i32 }
+                floats[f0 + count] = std.f64.from_bits(NAN_BITS)
+            } else {
+                if numeric_seen { fail Bad { at: count } }
+                mode = 2
+                let held: Vec<u8> = text[t.from..t.to].to_vec()
+                sentinels(count, encode, mut codes, mut text, mut strs, mut cur)
+                copy(held, mut text, cur.nt)
+                let moved = Text { escaped: true, from: cur.nt, to: cur.nt + held.len(), end: 0 }
+                if encode {
+                    last = category(src, moved, s0, mut index, mut text, mut strs, mut cur)?
+                    codes[c0 + count] = last
+                } else {
+                    let from = cur.nt
+                    let len = keep(src, moved, mut text, mut cur)?
+                    push_str(mut strs, mut cur, from.to_i64(), len)
+                }
+            }
+        } else if kind is .Null {
+            p.read_null()?
+            if mode == 2 {
+                if encode { codes[c0 + count] = -1i32 } else { push_str(mut strs, mut cur, -1i64, 0u64) }
+            } else {
+                if mode == 0 {
+                    widen(ints, i0, mut floats, f0, count)
+                    mode = 1
+                }
+                if !numeric_seen { codes[c0 + count] = -1i32 }
+                floats[f0 + count] = std.f64.from_bits(NAN_BITS)
+            }
+        } else {
+            fail Bad { at: count }
+        }
+        count = count + 1
+    }
+    if count == 0 { return Cells { kind: 5, a: 0, b: 0, c: 0, d: 0, end: 0 } }
+    if mode == 1 && !numeric_seen && !numeric {
+        sentinels(count, encode, mut codes, mut text, mut strs, mut cur)
+        mode = 2
+    }
+    let n = count.to_i64()
+    if mode == 0 {
+        cur.ni = i0 + count
+        return Cells { kind: 1, a: i0.to_i64(), b: n, c: 0, d: 0, end: 0 }
+    }
+    if mode == 1 {
+        cur.nf = f0 + count
+        return Cells { kind: 2, a: f0.to_i64(), b: n, c: 0, d: 0, end: 0 }
+    }
+    if encode {
+        cur.nc = c0 + count
+        return Cells { kind: 3, a: c0.to_i64(), b: n, c: s0.to_i64(), d: (cur.ns - s0).to_i64(), end: 0 }
+    }
+    Cells { kind: 4, a: 0, b: 0, c: s0.to_i64(), d: n, end: 0 }
+}
+
+@overflow(wrap)
+fn pull_scalar(
+    mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut text: [u8], mut cur: Cur,
+) -> Cells fails { Bad, std.json.Bad } {
+    let kind = p.peek_kind()?
+    let c = Cells { kind: 10, a: 0, b: 0, c: 0, d: 0, end: 0 }
+    if kind is .Str {
+        let t = pull_text(mut p, mut scratch, mut text, cur.nt)?
+        c.kind = 6
+        c.a = t.from.to_i64()
+        c.b = (t.to - t.from).to_i64()
+        cur.nt = t.to
+    } else if kind is .Number {
+        let token = p.read_raw()?
+        let (fits, value) = if is_int_token(token) { int_value(token) } else { (false, 0i64) }
+        c.kind = if fits { 7 } else { 8 }
+        c.a = if fits { value } else { float(token)?.to_bits().to_i64() }
+    } else if kind is .Bool {
+        c.kind = 9
+        c.a = if p.read_bool()? { 1 } else { 0 }
+    } else {
+        p.read_null()?
+    }
+    c
+}
+
+@overflow(wrap)
+fn pull_object(
+    src: [u8], mut p: std.json.Pull, mut scratch: std.bytes.Bytes, parent: i64, numeric: [u8], dict: [u8],
+    mut ints: [i64], mut floats: [f64], mut codes: [i32], mut strs: [i64], mut text: [u8],
+    mut table: [i64], mut cur: Cur,
+) fails { Bad, std.json.Bad } {
+    p.enter_object()?
+    while true {
+        let key_at = cur.nt
+        let key_len: u64 = 0
+        if p.next_field_key_bytes(mut scratch)? is .Some(key) {
+            key_len = key.len()
+            copy(key, mut text, key_at)
+        } else {
+            break
+        }
+        cur.nt = key_at + key_len
+        let row = cur.rows
+        cur.rows = row + 1
+        let cells = Cells { kind: 0, a: 0, b: 0, c: 0, d: 0, end: 0 }
+        let kind = p.peek_kind()?
+        if kind is .Object {
+            pull_object(
+                src, mut p, mut scratch, row.to_i64(), numeric, dict, mut ints, mut floats, mut codes,
+                mut strs, mut text, mut table, mut cur,
+            )?
+        } else if kind is .Array {
+            let is_numeric = has(numeric, text[key_at..key_at + key_len])
+            let encode = has(dict, text[key_at..key_at + key_len])
+            cells = pull_array(
+                src, mut p, mut scratch, is_numeric, encode, mut ints, mut floats, mut codes, mut strs,
+                mut text, mut cur,
+            )?
+        } else {
+            cells = pull_scalar(mut p, mut scratch, mut text, mut cur)?
+        }
+        put_row(mut table, row, key_at.to_i64(), key_len.to_i64(), cells, parent)
+    }
+}
+
+@overflow(wrap)
+fn pull_document(
+    src: [u8], numeric: [u8], dict: [u8], mut ints: [i64], mut floats: [f64], mut codes: [i32],
+    mut strs: [i64], mut text: [u8], mut table: [i64],
+) -> i64 fails { Bad, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(src, std.json.Surrogates.Reject)
+    let scratch = std.bytes.Bytes.new()
+    let cur = Cur { ni: 0, nf: 0, nc: 0, ns: 0, nt: 0, rows: 1 }
+    put_row(mut table, 0u64, -1i64, -1i64, Cells { kind: 0, a: 0, b: 0, c: 0, d: 0, end: 0 }, -1i64)
+    pull_object(
+        src, mut p, mut scratch, 0i64, numeric, dict, mut ints, mut floats, mut codes, mut strs,
+        mut text, mut table, mut cur,
+    )?
+    if skip_ws(src, p.offset()) != src.len() { fail Bad { at: p.offset() } }
+    cur.rows.to_i64()
+}
+
+@export("lap_pull")
+pub fn lap_pull(
+    src: [u8], numeric: [u8], dict: [u8], mut ints: [i64], mut floats: [f64], mut codes: [i32],
+    mut strs: [i64], mut text: [u8], mut table: [i64],
+) -> i64 {
+    try {
+        pull_document(
+            src, numeric, dict, mut ints, mut floats, mut codes, mut strs, mut text, mut table,
+        )?
+    } catch {
+        Bad { .. } => -1i64,
+        std.json.Bad { .. } => -1i64,
+    }
+}

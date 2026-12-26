@@ -1,0 +1,15 @@
+/// The gate of the Blood trial: can Python call a Blood shared library at all?
+namespace hello
+
+/// `out[i] = a[i] * b[i] + c`: written by C callers, one loop, no allocation.
+@export("hello_muladd")
+pub fn muladd(a: [f64], b: [f64], c: f64, mut out: [f64]) -> i32 {
+    for i in 0..a.len() {
+        out[i] = a[i] * b[i] + c
+    }
+    0
+}
+
+/// Reads `a[at]`: traps when `at` is outside.
+@export("hello_at")
+pub fn at(a: [f64], at: u64) -> f64 { a[at] }

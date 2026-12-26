@@ -150,6 +150,7 @@ pub fn decode_frame_into(src: &[u8], dst: &mut [u8]) -> Result<usize, FrameError
     };
     let dst = &mut dst[..limit];
     let mut out = 0usize;
+    let mut scratch: Vec<u8> = Vec::new();
     loop {
         let word: [u8; 4] = src
             .get(pos..pos + 4)
@@ -177,14 +178,14 @@ pub fn decode_frame_into(src: &[u8], dst: &mut [u8]) -> Result<usize, FrameError
         let (head, tail) = dst.split_at_mut(out);
         let room = block_max.min(tail.len());
         let dict = if linked { &head[out.saturating_sub(WINDOW)..] } else { &head[..0] };
-        // liblz4's wild copies may scribble on the room past a block's output
-        // (the next block overwrites it). With the content size known the
-        // last block's room is exactly its output; without it, the last block
-        // (the end mark follows) goes through a scratch buffer, so the bytes
-        // past the content stay untouched.
-        let last_of_unsized = content_size.is_none() && src.get(pos..pos + 4) == Some(&[0; 4]);
-        let written = if last_of_unsized {
-            let mut scratch = vec![0u8; room];
+        // liblz4's wild copies may scribble on the room past a block's output.
+        // With the content size known, `dst` ends with the content and the
+        // blocks that follow overwrite it. Without it, the blocks that follow
+        // may be shorter than the scribbled bytes, so every block goes through a
+        // scratch buffer and the bytes past the content stay untouched (tif1
+        // writes its rows with the size).
+        let written = if content_size.is_none() {
+            scratch.resize(room, 0);
             decode_block(block, &mut scratch, dict).inspect(|&n| {
                 tail[..n].copy_from_slice(&scratch[..n]);
             })

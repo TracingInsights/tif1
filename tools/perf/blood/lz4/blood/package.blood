@@ -1,0 +1,1 @@
+Package { name: "lz4b", ffi: Ffi { symbols: ["lz4b_*"] } }

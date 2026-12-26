@@ -38,6 +38,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 mod lz4;
+mod number;
 mod telcols;
 mod telfile;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
@@ -63,6 +64,21 @@ enum Value {
 /// Categories looked up by linear scan up to this many; beyond it a hash index
 /// keeps a high-cardinality channel linear in its length.
 const DICT_LINEAR_MAX: usize = 32;
+
+/// Objects nested deeper are refused (a lap payload has two levels): the parser and
+/// `to_py` recurse, and a hostile payload must not run out of stack.
+const MAX_DEPTH: usize = 64;
+
+/// Most samples a channel gets room for before they are read (a lap has 300 to 1,000);
+/// a longer one grows, and a payload of many short arrays cannot ask for much.
+const MAX_ROOM: usize = 1024;
+
+/// The int samples as floats, in a vector with the same room.
+fn widen(ints: &Vec<i64>) -> Vec<f64> {
+    let mut floats = Vec::with_capacity(ints.capacity());
+    floats.extend(ints.iter().map(|&v| v as f64));
+    floats
+}
 
 /// Collects the string samples of one channel: plain owned strings, or
 /// dictionary codes into first-appearance categories.
@@ -167,9 +183,14 @@ impl StrSink {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
-    // Per-element flag for the array being parsed: true when the sentinel
-    // was a JSON null rather than the "None" string.
+    // Per-element flag for the array being parsed, as long as it holds only
+    // sentinels: true for a JSON null, false for the "None" string.
     null_marks: Vec<bool>,
+    // Objects open around `pos`.
+    depth: usize,
+    // Samples of the channel before: the channels of a lap are equally long, so
+    // the next one gets room for exactly that many (the arrays keep their room).
+    samples: usize,
 }
 
 type ParseResult<T> = Result<T, String>;
@@ -180,6 +201,8 @@ impl<'a> Parser<'a> {
             bytes,
             pos: 0,
             null_marks: Vec::new(),
+            depth: 0,
+            samples: 512,
         }
     }
 
@@ -342,7 +365,7 @@ impl<'a> Parser<'a> {
     fn parse_array(&mut self, numeric_hint: bool, encode: bool) -> ParseResult<Channel> {
         // Opening bracket consumed. Elements are typed as we go; the
         // representation widens ints -> floats -> strings, never narrows.
-        let mut ints: Vec<i64> = Vec::with_capacity(512);
+        let mut ints: Vec<i64> = Vec::with_capacity(self.samples);
         let mut floats: Vec<f64> = Vec::new();
         let mut strings = StrSink::new(false, 0);
         // 0 = ints, 1 = floats, 2 = strings
@@ -360,15 +383,49 @@ impl<'a> Parser<'a> {
         }
         loop {
             self.skip_ws();
+            // A plain number in one pass, then its comma: nearly every sample.
+            // Whatever `number` leaves goes through the token path below.
+            if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
+                let end = match mode {
+                    0 => number::int(self.bytes, self.pos).map(|(value, end)| {
+                        ints.push(value);
+                        end
+                    }),
+                    1 => number::float(self.bytes, self.pos).map(|(value, end)| {
+                        floats.push(value);
+                        end
+                    }),
+                    _ => None,
+                };
+                if let Some(end) = end {
+                    self.pos = end;
+                    numeric_seen = true;
+                    count += 1;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            continue;
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+                    }
+                }
+            }
             match self.peek() {
                 Some(b'"') => {
                     self.pos += 1;
                     let raw = self.parse_string_bytes()?;
-                    self.null_marks.push(false);
+                    if !numeric_seen {
+                        self.null_marks.push(false);
+                    }
                     if *raw == *b"None" {
                         match mode {
                             0 => {
-                                floats = ints.iter().map(|&v| v as f64).collect();
+                                floats = widen(&ints);
                                 ints = Vec::new();
                                 floats.push(f64::NAN);
                                 mode = 1;
@@ -397,10 +454,12 @@ impl<'a> Parser<'a> {
                     if !self.parse_literal(b"null") {
                         return Err("bad literal".into());
                     }
-                    self.null_marks.push(true);
+                    if !numeric_seen {
+                        self.null_marks.push(true);
+                    }
                     match mode {
                         0 => {
-                            floats = ints.iter().map(|&v| v as f64).collect();
+                            floats = widen(&ints);
                             ints = Vec::new();
                             floats.push(f64::NAN);
                             mode = 1;
@@ -412,19 +471,18 @@ impl<'a> Parser<'a> {
                 Some(b'-') | Some(b'0'..=b'9') => {
                     let (is_int, token) = self.number_token()?;
                     numeric_seen = true;
-                    self.null_marks.push(false);
                     match mode {
                         0 if is_int => match Self::parse_i64(token) {
                             Ok(v) => ints.push(v),
                             Err(_) => {
-                                floats = ints.iter().map(|&v| v as f64).collect();
+                                floats = widen(&ints);
                                 ints = Vec::new();
                                 floats.push(Self::parse_f64(token)?);
                                 mode = 1;
                             }
                         },
                         0 => {
-                            floats = ints.iter().map(|&v| v as f64).collect();
+                            floats = widen(&ints);
                             ints = Vec::new();
                             floats.push(Self::parse_f64(token)?);
                             mode = 1;
@@ -449,6 +507,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
             }
         }
+        self.samples = count.min(MAX_ROOM);
         if !numeric_seen && mode == 1 && !numeric_hint {
             // Every sample was a sentinel in a channel that is not numeric by
             // contract (DriverAhead on a lap with nobody ahead): hand the
@@ -515,10 +574,15 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self, keys: &ChannelKeys) -> ParseResult<Value> {
         // Opening brace consumed.
+        if self.depth == MAX_DEPTH {
+            return Err("objects nested too deep".into());
+        }
+        self.depth += 1;
         let mut items: Vec<(String, Value)> = Vec::with_capacity(20);
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Value::Object(items));
         }
         loop {
@@ -545,6 +609,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
             }
         }
+        self.depth -= 1;
         Ok(Value::Object(items))
     }
 
@@ -897,4 +962,27 @@ fn tif1_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tel_decode_file, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(source: &[u8]) -> ParseResult<Value> {
+        let keys = ChannelKeys { numeric: HashSet::new(), dict: HashSet::new() };
+        Parser::new(source).parse_value(&keys)
+    }
+
+    #[test]
+    fn deep_objects_are_refused() {
+        let nested = |depth: usize| {
+            [b"{\"a\":".repeat(depth), b"1".to_vec(), b"}".repeat(depth)].concat()
+        };
+        assert!(parse(&nested(MAX_DEPTH)).is_ok());
+        assert!(parse(&nested(MAX_DEPTH + 1)).is_err());
+        assert!(parse(&nested(1_000_000)).is_err());
+        // objects side by side do not add up
+        let wide = [b"{\"z\":0".to_vec(), b",\"a\":{},\"b\":{\"c\":1}".repeat(500), b"}".to_vec()];
+        assert!(parse(&wide.concat()).is_ok());
+    }
 }

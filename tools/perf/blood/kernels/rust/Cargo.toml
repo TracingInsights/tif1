@@ -1,0 +1,20 @@
+[package]
+name = "blk_kernels"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[features]
+pool = []
+
+# the release profile of native/Cargo.toml
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[workspace]

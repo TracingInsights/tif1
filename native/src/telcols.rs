@@ -398,6 +398,82 @@ fn interval(t: &[f64], x: f64, n: usize, hint: usize) -> usize {
     (upper as i64 - 1).clamp(2, n as i64 - 1) as usize
 }
 
+/// The three diagonals of the knots' collocation matrix; false when an entry
+/// falls outside them. (Functions of their own: the slices cannot overlap, so
+/// the loops keep their values in registers.)
+#[inline(never)]
+fn collocate(t: &[f64], xd: &[f64], sub: &mut [f64], diag: &mut [f64], sup: &mut [f64]) -> bool {
+    let n = xd.len();
+    let mut hint = usize::MAX;
+    for i in 0..n {
+        let l = interval(t, xd[i], n, hint);
+        hint = l;
+        let h = de_boor2(t, xd[i], l);
+        let offset = l as i64 - 2 - i as i64;
+        for (c, &value) in h.iter().enumerate() {
+            match offset + c as i64 {
+                -1 => sub[i] = value,
+                0 => diag[i] = value,
+                1 => sup[i] = value,
+                _ => {
+                    if value != 0.0 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Forward elimination: `factor` comes in as the lower diagonal and leaves as
+/// the multiples of row `i - 1` taken from row `i`; `diag` is updated.
+#[inline(never)]
+fn eliminate(factor: &mut [f64], diag: &mut [f64], sup: &[f64]) {
+    let n = diag.len();
+    let (factor, sup) = (&mut factor[..n], &sup[..n]);
+    factor[0] = 0.0;
+    let mut last = diag[0];
+    for i in 1..n {
+        let f = factor[i] / last;
+        factor[i] = f;
+        last = diag[i] - f * sup[i - 1];
+        diag[i] = last;
+    }
+}
+
+/// Both sweeps for one right side, in place: `y` ends as the coefficients.
+#[inline(never)]
+fn solve(factor: &[f64], diag: &[f64], sup: &[f64], y: &mut [f64]) {
+    let n = y.len();
+    let (factor, diag, sup) = (&factor[..n], &diag[..n], &sup[..n]);
+    let mut last = y[0];
+    for i in 1..n {
+        last = y[i] - factor[i] * last;
+        y[i] = last;
+    }
+    last /= diag[n - 1];
+    y[n - 1] = last;
+    for i in (0..n - 1).rev() {
+        last = (y[i] - sup[i] * last) / diag[i];
+        y[i] = last;
+    }
+}
+
+/// The knot interval and the B-spline values of every target that is not NaN.
+#[inline(never)]
+fn place(t: &[f64], xe: &[f64], n: usize, targets: &mut [(usize, [f64; 3])]) {
+    let mut hint = usize::MAX;
+    for (slot, &x) in targets.iter_mut().zip(xe) {
+        if x.is_nan() {
+            continue;
+        }
+        let l = interval(t, x, n, hint);
+        hint = l;
+        *slot = (l, de_boor2(t, x, l));
+    }
+}
+
 /// The part of a lap's quadratic interpolating spline that depends on the
 /// dates only (`xd` through the points, `xe` at the targets): the knots'
 /// collocation matrix after elimination and each target's B-spline values.
@@ -436,61 +512,25 @@ impl Basis {
             t.push((xd[i + 1] + xd[i]) / 2.0);
         }
         t.extend_from_slice(&[xd[n - 1]; 3]);
-        let (mut sub, mut diag, mut sup) = (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
-        let mut hint = usize::MAX;
-        for i in 0..n {
-            let l = interval(&t, xd[i], n, hint);
-            hint = l;
-            let h = de_boor2(&t, xd[i], l);
-            let offset = l as i64 - 2 - i as i64;
-            for (c, &value) in h.iter().enumerate() {
-                match offset + c as i64 {
-                    -1 => sub[i] = value,
-                    0 => diag[i] = value,
-                    1 => sup[i] = value,
-                    _ => {
-                        if value != 0.0 {
-                            return unusable;
-                        }
-                    }
-                }
-            }
+        let (mut factor, mut diag, mut sup) = (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
+        if !collocate(&t, xd, &mut factor, &mut diag, &mut sup) {
+            return unusable;
         }
-        let mut factor = vec![0.0f64; n];
-        for i in 1..n {
-            factor[i] = sub[i] / diag[i - 1];
-            diag[i] = diag[i] - factor[i] * sup[i - 1];
-        }
-        let mut targets = Vec::with_capacity(xe.len());
-        let mut hint = usize::MAX;
-        for &x in xe {
-            if x.is_nan() {
-                targets.push((usize::MAX, [0.0; 3]));
-                continue;
-            }
-            let l = interval(&t, x, n, hint);
-            hint = l;
-            targets.push((l, de_boor2(&t, x, l)));
-        }
+        eliminate(&mut factor, &mut diag, &sup);
+        let mut targets = vec![(usize::MAX, [0.0f64; 3]); xe.len()];
+        place(&t, xe, n, &mut targets);
         Basis { usable: true, sup, diag, factor, targets }
     }
 
     /// The spline through `(xd, yd)` at the targets, into `out` (one per target).
-    pub fn evaluate(&self, yd: &[f64], out: &mut [f64]) {
+    /// `yd` is used up: it ends as the spline's coefficients.
+    pub fn evaluate(&self, yd: &mut [f64], out: &mut [f64]) {
         if !self.usable {
             out.fill(0.0);
             return;
         }
-        let n = yd.len();
-        let mut r = yd.to_vec();
-        for i in 1..n {
-            r[i] = r[i] - self.factor[i] * r[i - 1];
-        }
-        let mut coef = vec![0.0f64; n];
-        coef[n - 1] = r[n - 1] / self.diag[n - 1];
-        for i in (0..n - 1).rev() {
-            coef[i] = (r[i] - self.sup[i] * coef[i + 1]) / self.diag[i];
-        }
+        solve(&self.factor, &self.diag, &self.sup, yd);
+        let coef = &*yd;
         for (slot, &(l, h)) in out.iter_mut().zip(&self.targets) {
             *slot = if l == usize::MAX {
                 f64::NAN
@@ -503,7 +543,7 @@ impl Basis {
 
 /// Quadratic interpolating spline through `(xd, yd)` evaluated at `xe`
 /// (see `_spline_lap` in the Python codec: same knots, same operations).
-fn spline_lap(xd: &[f64], yd: &[f64], xe: &[f64], out: &mut [f64]) {
+fn spline_lap(xd: &[f64], yd: &mut [f64], xe: &[f64], out: &mut [f64]) {
     Basis::new(xd, xe).evaluate(yd, out);
 }
 
@@ -529,9 +569,9 @@ pub fn spline(dates: &[f64], values: &[f64], points: &[bool], targets: &[i64], s
         }
         let rows: Vec<usize> = (start..stop).filter(|&r| points[r]).collect();
         let xd: Vec<f64> = rows.iter().map(|&r| dates[r]).collect();
-        let yd: Vec<f64> = rows.iter().map(|&r| values[r]).collect();
+        let mut yd: Vec<f64> = rows.iter().map(|&r| values[r]).collect();
         let xe: Vec<f64> = targets[first..next].iter().map(|&r| dates[r as usize]).collect();
-        spline_lap(&xd, &yd, &xe, &mut out[first..next]);
+        spline_lap(&xd, &mut yd, &xe, &mut out[first..next]);
     }
     if next != targets.len() {
         return Err("spline targets outside the laps");

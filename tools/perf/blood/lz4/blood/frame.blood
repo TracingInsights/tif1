@@ -1,0 +1,104 @@
+/// `native/src/lz4.rs` in Blood: one LZ4 frame decoded into the caller's buffer.
+///
+/// The same frame rules and the same three refusals as the Rust code, line by line. A linked block is
+/// decoded with all the output before it as history, in place.
+namespace lz4b
+
+priv const UNSUPPORTED: i64 = -1
+priv const TOO_SMALL: i64 = -2
+priv const CORRUPT: i64 = -3
+priv const WINDOW: u64 = 65_536
+/// What the block decoders return for a refused block.
+priv const REFUSED: u64 = std.u64.MAX
+
+/// Decodes `src` into the front of `dst`; the length of the content, or -1 (unsupported),
+/// -2 (`dst` too small), -3 (corrupt).
+@export("lz4b_frame_into")
+pub fn frame_into(src: [u8], mut dst: [u8]) -> i64 { decode_frame(src, mut dst, false) }
+
+/// The same frame code on the unchanged block decoder of Blood's `pkg/lz4`.
+@export("lz4b_frame_pkg")
+pub fn frame_pkg(src: [u8], mut dst: [u8]) -> i64 { decode_frame(src, mut dst, true) }
+
+priv fn run_block(block: [u8], mut dst: [u8], base: u64, low: u64, pkg: bool) -> u64 {
+    if pkg {
+        return try { decompress_block_slice_at(block, mut dst, base)? } catch { _ => REFUSED }
+    }
+    decode_block(block, mut dst, base, low)
+}
+
+/// The last block of a frame without a content size: through a scratch buffer (history, then the
+/// room), so that the bytes of `dst` past the content stay untouched.
+priv fn run_last_unsized(block: [u8], mut dst: [u8], out: u64, room: u64, linked: bool, pkg: bool) -> u64 {
+    let kept = if linked { std.num.min<u64>(out, WINDOW) } else { 0u64 }
+    let scratch: buf<u8> = std.buf.filled<u8>(kept + room, 0u8)
+    if kept > 0 { scratch.copy_from_slice(0u64, dst, out - kept, kept) }
+    let work: [u8] = scratch.slice_u8_mut(0u64, kept + room)
+    let written = run_block(block, mut work, kept, kept, pkg)
+    if written != REFUSED {
+        if !copy_bytes_exact(mut dst, out, work, kept, written) { return REFUSED }
+    }
+    written
+}
+
+@overflow(wrap)
+priv fn decode_frame(src: [u8], mut dst: [u8], pkg: bool) -> i64 {
+    let len = src.len()
+    if len < 7 || std.bytes.load_u32_le(src, 0) != 0x184d_2204u32 { return UNSUPPORTED }
+    let flg = src[4]
+    let bd = src[5]
+    if (flg >> 6u8) != 1u8 { return UNSUPPORTED }
+    // Checksums, a dictionary id.
+    if (flg & 0x15u8) != 0u8 { return UNSUPPORTED }
+    let linked = (flg & 0x20u8) == 0u8
+    let sized = (flg & 0x08u8) != 0u8
+    let block_max: u64 = match (bd >> 4u8) & 7u8 {
+        4u8 => 65_536u64,
+        5u8 => 262_144u64,
+        6u8 => 1_048_576u64,
+        7u8 => 4_194_304u64,
+        _ => return CORRUPT,
+    }
+    let pos: u64 = 6
+    let limit = dst.len()
+    if sized {
+        if len - pos < 8 { return CORRUPT }
+        let size = std.bytes.load_u64_le(src, pos)
+        pos += 8
+        if size > limit { return TOO_SMALL }
+        limit = size
+    }
+    pos += 1 // the header's checksum byte
+    let out: u64 = 0
+    while true {
+        if pos > len || len - pos < 4 { return CORRUPT }
+        let word = std.bytes.load_u32_le(src, pos)
+        pos += 4
+        if word == 0u32 { break }
+        let size = (word & 0x7fff_ffffu32).to_u64()
+        if size > block_max || size > len - pos { return CORRUPT }
+        let block: [u8] = src[pos..pos + size]
+        pos += size
+        if (word & 0x8000_0000u32) != 0u32 {
+            if size > limit - out { return TOO_SMALL }
+            std.slice.copy_bytes(mut dst[out..out + size], block)
+            out += size
+            continue
+        }
+        let room = std.num.min<u64>(block_max, limit - out)
+        let last_unsized = !sized && len - pos >= 4 && std.bytes.load_u32_le(src, pos) == 0u32
+        let written = if last_unsized {
+            run_last_unsized(block, mut dst, out, room, linked, pkg)
+        } else if linked {
+            run_block(block, mut dst[0u64..out + room], out, 0, pkg)
+        } else {
+            run_block(block, mut dst[out..out + room], 0, 0, pkg)
+        }
+        if written == REFUSED {
+            return if !sized && room < block_max { TOO_SMALL } else { CORRUPT }
+        }
+        out += written
+    }
+    if sized && out != limit { return CORRUPT }
+    out.to_i64()
+}

@@ -1,0 +1,334 @@
+/// The hand-written float parser: `rust/src/simd.rs` step by step. What the fast paths leave goes to
+/// the standard library.
+namespace lapjson
+
+/// `true` parses floats with `own_float`, `false` with `std.num.parse_f64_bytes` (`build.sh` sets it).
+pub const OWN: bool = true
+/// `true` reads plain numbers in one pass (`direct`), without looking for the end of the token first.
+pub const DIRECT: bool = true
+
+pub const TEN: [u64; 16] = [
+    1u64, 10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64, 10000000u64, 100000000u64,
+    1000000000u64, 10000000000u64, 100000000000u64, 1000000000000u64, 10000000000000u64,
+    100000000000000u64, 1000000000000000u64,
+]
+pub const TEN_F: [f64; 16] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+    10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0,
+    1000000000000000.0,
+]
+/// `0xff` in the last `k` of the 16 bytes at `k`.
+pub const MASK: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+@cold
+fn general(token: [u8]) -> f64 fails { Bad } {
+    try { std.num.parse_f64_bytes(token)? } catch { std.Malformed { at } => fail Bad { at } }
+}
+
+@inline(always)
+fn load4(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) ^ 0x3030_3030u32 }
+
+@inline(always)
+fn load8(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) ^ 0x3030_3030_3030_3030u64 }
+
+@inline(always) @overflow(wrap)
+fn bad4(d: u32) -> u32 { (d | (d + 0x0606_0606u32)) & 0xF0F0_F0F0u32 }
+
+@inline(always) @overflow(wrap)
+fn bad8(d: u64) -> u64 { (d | (d + 0x0606_0606_0606_0606u64)) & 0xF0F0_F0F0_F0F0_F0F0u64 }
+
+@inline(always) @overflow(wrap)
+fn dec4(d: u32) -> u64 {
+    let a: u32 = ((d * 2561u32) >> 8u32) & 0x00FF_00FFu32
+    ((a * 6553601u32) >> 16u32).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+fn dec8(d: u64) -> u64 {
+    let a: u64 = ((d * 2561u64) >> 8u64) & 0x00FF_00FF_00FF_00FFu64
+    let b: u64 = (a * 6553601u64) >> 16u64
+    (b & 0xFFFFu64) * 10000u64 + (b >> 32u64)
+}
+
+@inline(always)
+fn load16(b: [u8], at: u64) -> simd<u8, 16> { std.simd.u8x16.load(b, at) ^ std.simd.u8x16.splat(48u8) }
+
+/// 16 digits: pairs, then fours, then eights.
+@inline(always) @overflow(wrap)
+fn dec16(d: simd<u8, 16>) -> u64 {
+    let even: simd<i16, 8> = std.simd.i16x8.from_array([
+        d.lane(0).to_i16(), d.lane(2).to_i16(), d.lane(4).to_i16(), d.lane(6).to_i16(),
+        d.lane(8).to_i16(), d.lane(10).to_i16(), d.lane(12).to_i16(), d.lane(14).to_i16(),
+    ])
+    let odd: simd<i16, 8> = std.simd.i16x8.from_array([
+        d.lane(1).to_i16(), d.lane(3).to_i16(), d.lane(5).to_i16(), d.lane(7).to_i16(),
+        d.lane(9).to_i16(), d.lane(11).to_i16(), d.lane(13).to_i16(), d.lane(15).to_i16(),
+    ])
+    let pairs: simd<i16, 8> = even * std.simd.i16x8.splat(10i16) + odd
+    let fours: simd<i32, 4> = pairs.madd(std.simd.i16x8.from_array([
+        100i16, 1i16, 100i16, 1i16, 100i16, 1i16, 100i16, 1i16,
+    ]))
+    let eights: simd<i32, 4> = std.simd.i16x8.from_array([
+        fours.lane(0).to_i16(), fours.lane(1).to_i16(), fours.lane(2).to_i16(), fours.lane(3).to_i16(),
+        0i16, 0i16, 0i16, 0i16,
+    ]).madd(std.simd.i16x8.from_array([10000i16, 1i16, 10000i16, 1i16, 0i16, 0i16, 0i16, 0i16]))
+    eights.lane(0).to_u32().to_u64() * 100000000u64 + eights.lane(1).to_u32().to_u64()
+}
+
+/// `w * 10^exp` with the sign bit; `false` when Eisel-Lemire cannot decide it.
+@inline(always) @overflow(wrap)
+fn scaled(w: u64, exp: i64, sign: u64) -> (bool, f64) {
+    if w == 0u64 { return (true, std.f64.from_bits(sign)) }
+    let index = (exp + 342i64).to_u64()
+    if index > 650u64 { return (false, 0.0) }
+    let zeros: u64 = w.leading_zeros()
+    let wide = w << (zeros & 63u64)
+    let upper: u64 = wide.mul_hi(POW5_HIGH[index])
+    let lower: u64 = wide * POW5_HIGH[index]
+    if (upper & 0x1ffu64) == 0x1ffu64 {
+        let sum: u64 = lower + wide.mul_hi(POW5_LOW[index])
+        if sum < lower { upper = upper + 1u64 }
+        lower = sum
+        if lower == 0xFFFF_FFFF_FFFF_FFFFu64 && (upper & 0x1ffu64) == 0x1ffu64 { return (false, 0.0) }
+    }
+    let top = upper >> 63u64
+    let shift = 9u64 + top
+    let power = ((217706i64 * exp + 71106560i64) >> 16i64).to_u64() + top - zeros
+    if power >= 2046u64 { return (false, 0.0) }
+    let m54 = upper >> (shift & 63u64)
+    if lower <= 1u64 && (m54 & 3u64) == 1u64 && (upper & ((1u64 << (shift & 63u64)) - 1u64)) == 0u64 {
+        return (false, 0.0)
+    }
+    (true, std.f64.from_bits(sign | ((power << 52u64) + ((m54 + 1u64) >> 1u64))))
+}
+
+@inline(always)
+fn from_parts(token: [u8], w: u64, exp: i64, sign: u64) -> f64 fails { Bad } {
+    let (known, value) = scaled(w, exp, sign)
+    if known { value } else { general(token)? }
+}
+
+/// The exponent part at `from` added to `exp`; `false` leaves the token to `general`.
+@inline(always) @overflow(wrap)
+fn exponent(token: [u8], from: u64, exp: i64) -> (bool, i64) {
+    let len = token.len()
+    if (token[from] | 32u8) != 'e' || from + 1u64 >= len { return (false, 0i64) }
+    let sign = token[from + 1u64]
+    let negative = sign == '-'
+    let first: u64 = if negative || sign == '+' { from + 2u64 } else { from + 1u64 }
+    if first >= len || len - first > 4u64 { return (false, 0i64) }
+    let value: i64 = 0
+    for i in first..len {
+        let d = token[i] - 48u8
+        if d > 9u8 { return (false, 0i64) }
+        value = 10i64 * value + d.to_i64()
+    }
+    (true, if negative { exp - value } else { exp + value })
+}
+
+@inline(always) @overflow(wrap)
+fn finish(token: [u8], w: u64, at: u64, exp: i64, sign: u64) -> f64 fails { Bad } {
+    if at == token.len() { return from_parts(token, w, exp, sign)? }
+    let (known, sum) = exponent(token, at, exp)
+    if known { from_parts(token, w, sum, sign)? } else { general(token)? }
+}
+
+/// Digits from `start`, 8 at a time; `false` when more than 19 may come together.
+@inline(always) @overflow(wrap)
+fn digits(token: [u8], start: u64, w0: u64) -> (bool, u64, u64) {
+    let len = token.len()
+    let at = start
+    let w = w0
+    while at + 8u64 <= len && w < 100000000000u64 {
+        let d = load8(token, at)
+        let bad = bad8(d)
+        if bad != 0u64 {
+            let k: u64 = bad.trailing_zeros() >> 3u64
+            if k != 0u64 { w = w * TEN[k & 15u64] + dec8(d << ((64u64 - 8u64 * k) & 63u64)) }
+            return (true, w, at + k)
+        }
+        w = w * 100000000u64 + dec8(d)
+        at = at + 8u64
+    }
+    while at < len {
+        let d = token[at] - 48u8
+        if d > 9u8 { break }
+        if w >= 1000000000000000000u64 { return (false, 0u64, 0u64) }
+        w = w * 10u64 + d.to_u64()
+        at = at + 1u64
+    }
+    (true, w, at)
+}
+
+/// Four and more digits before the point (or no point).
+@inline(never) @overflow(wrap)
+fn long_float(token: [u8], start: u64, sign: u64) -> f64 fails { Bad } {
+    let (fits, w, at) = digits(token, start, 0u64)
+    if !fits || at == start { return general(token)? }
+    let exp: i64 = 0
+    if at < token.len() && token[at] == '.' {
+        let from = at + 1u64
+        let (more, w2, at2) = digits(token, from, w)
+        if !more { return general(token)? }
+        w = w2
+        at = at2
+        exp = from.to_i64() - at.to_i64()
+    }
+    finish(token, w, at, exp, sign)?
+}
+
+@inline @overflow(wrap)
+fn own_float(token: [u8]) -> f64 fails { Bad } {
+    let len = token.len()
+    if len == 0u64 { fail Bad { at: 0 } }
+    let start: u64 = if token[0u64] == '-' { 1u64 } else { 0u64 }
+    let sign = start << 63u64
+    let rem = len - start
+    if rem >= 16u64 {
+        let d4 = load4(token, start)
+        let bad = bad4(d4)
+        let at4: u32 = bad.trailing_zeros() & 24u32
+        // One to three digits, then the point (`.` ^ `0` is 0x1e).
+        if bad == 0u32 || at4 == 0u32 || ((d4 >> at4) & 255u32) != 0x1eu32 {
+            return long_float(token, start, sign)?
+        }
+        let w = dec4(d4 << ((32u32 - at4) & 31u32))
+        let from = start + (at4 >> 3u32).to_u64() + 1u64
+        let count = len - from
+        if count < 16u64 {
+            let d: simd<u8, 16> = load16(token, len - 16u64) & std.simd.u8x16.load(MASK, count)
+            if (d > 9u8).any() { return long_float(token, start, sign)? }
+            w = w * TEN[count & 15u64] + dec16(d)
+            return from_parts(token, w, 0i64 - count.to_i64(), sign)?
+        }
+        let d: simd<u8, 16> = load16(token, from)
+        if (d > 9u8).any() { return long_float(token, start, sign)? }
+        w = w * 10000000000000000u64 + dec16(d)
+        let at = from + 16u64
+        while at < len && w < 1000000000000000000u64 {
+            let next = token[at] - 48u8
+            if next > 9u8 { break }
+            w = w * 10u64 + next.to_u64()
+            at = at + 1u64
+        }
+        if at < len && is_digit(token[at]) { return general(token)? }
+        return finish(token, w, at, from.to_i64() - at.to_i64(), sign)?
+    }
+    // At most 15 characters: a decimal with a point is exact in `f64` before one division.
+    if rem >= 8u64 {
+        let d = load8(token, start)
+        let bad = bad8(d)
+        if bad != 0u64 {
+            let keep = (8u64 * (16u64 - rem)) & 63u64
+            let tail = (load8(token, len - 8u64) >> keep) << keep
+            let dot: u64 = bad.trailing_zeros() & 56u64
+            let high = 0xFFFF_FFFF_FFFF_FF00u64 << dot
+            if ((d >> dot) & 255u64) == 0x1eu64 && dot != 0u64 && (bad & high) == 0u64
+                && (rem == 8u64 || bad8(tail) == 0u64) {
+                let w = dec8(((d & ((1u64 << dot) - 1u64)) << 8u64) | (d & high))
+                if rem > 8u64 { w = w * TEN[(rem - 8u64) & 15u64] + dec8(tail) }
+                let mag: f64 = w.to_i64().to_f64() / TEN_F[(rem - (dot >> 3u64) - 1u64) & 15u64]
+                return std.f64.from_bits(mag.to_bits() | sign)
+            }
+        }
+    } else if rem >= 4u64 {
+        let keep = 8u64 * (8u64 - rem)
+        let low = load4(token, start).to_u64() << keep
+        let d = (low & 0xFFFF_FFFFu64) | (load4(token, len - 4u64).to_u64() << 32u64)
+        let bad = bad8(d)
+        if bad != 0u64 {
+            let dot: u64 = bad.trailing_zeros() & 56u64
+            let high = 0xFFFF_FFFF_FFFF_FF00u64 << dot
+            if ((d >> dot) & 255u64) == 0x1eu64 && (bad & high) == 0u64 && dot > keep {
+                let w = dec8(((d & ((1u64 << dot) - 1u64)) << 8u64) | (d & high))
+                let mag: f64 = w.to_i64().to_f64() / TEN_F[(7u64 - (dot >> 3u64)) & 15u64]
+                return std.f64.from_bits(mag.to_bits() | sign)
+            }
+        }
+    }
+    let w: u64 = 0
+    let at = start
+    let point: u64 = std.u64.MAX
+    while at < len {
+        let d = token[at] - 48u8
+        if d > 9u8 {
+            if token[at] != '.' || point != std.u64.MAX { break }
+            point = at
+        } else {
+            w = w * 10u64 + d.to_u64()
+        }
+        at = at + 1u64
+    }
+    let after: u64 = if point == std.u64.MAX { 0u64 } else { at - point - 1u64 }
+    if at == start || (point == start && after == 0u64) { fail Bad { at } }
+    if at == len {
+        let mag: f64 = w.to_i64().to_f64() / TEN_F[after & 15u64]
+        return std.f64.from_bits(mag.to_bits() | sign)
+    }
+    finish(token, w, at, 0i64 - after.to_i64(), sign)?
+}
+
+/// Does the number token go on with this byte?
+@inline(always)
+fn goes_on(b: u8) -> bool { is_digit(b) || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' }
+
+/// The float at `pos` in one pass, without looking for its end first, and the position after it.
+/// End 0 leaves it to the token path: no plain `12.345`, more than 19 digits, the ends of the source.
+@inline(always) @overflow(wrap)
+fn direct(src: [u8], pos: u64) -> (f64, u64) {
+    if src.len() < pos + 40u64 { return (0.0, 0u64) }
+    let start: u64 = if src[pos] == '-' { pos + 1u64 } else { pos }
+    let sign = (start - pos) << 63u64
+    let d = load8(src, start)
+    let bad = bad8(d)
+    let dot: u64 = bad.trailing_zeros() & 56u64
+    if bad == 0u64 || dot == 0u64 || ((d >> dot) & 255u64) != 0x1eu64 { return (0.0, 0u64) }
+    let w = dec8(d << (64u64 - dot))
+    let whole = dot >> 3u64
+    let from = start + whole + 1u64
+    let digits: simd<u8, 16> = load16(src, from)
+    let mask: u32 = (digits > 9u8).bitmask()
+    let at: u64 = 0
+    if mask != 0u32 {
+        let count: u64 = mask.trailing_zeros().to_u64()
+        at = from + count
+        if count == 0u64 || whole + count > 19u64 || at < 16u64 { return (0.0, 0u64) }
+        let last: simd<u8, 16> = load16(src, at - 16u64) & std.simd.u8x16.load(MASK, count & 15u64)
+        w = w * TEN[count & 15u64] + dec16(last)
+    } else {
+        if whole > 3u64 { return (0.0, 0u64) }
+        w = w * 10000000000000000u64 + dec16(digits)
+        at = from + 16u64
+        while w < 1000000000000000000u64 {
+            if at >= src.len() { return (0.0, 0u64) }
+            let next = src[at] - 48u8
+            if next > 9u8 { break }
+            w = w * 10u64 + next.to_u64()
+            at = at + 1u64
+        }
+    }
+    if at >= src.len() || goes_on(src[at]) { return (0.0, 0u64) }
+    let (known, value) = scaled(w, from.to_i64() - at.to_i64(), sign)
+    if known { (value, at) } else { (0.0, 0u64) }
+}
+
+/// The same for an integer of at most 18 digits.
+@inline(always) @overflow(wrap)
+fn direct_int(src: [u8], pos: u64) -> (i64, u64) {
+    let negative = src[pos] == '-'
+    let start: u64 = if negative { pos + 1u64 } else { pos }
+    let at = start
+    let value: i64 = 0
+    while true {
+        if at >= src.len() { return (0i64, 0u64) }
+        let d = src[at] - 48u8
+        if d > 9u8 { break }
+        value = value * 10i64 + d.to_i64()
+        at = at + 1u64
+    }
+    if at == start || at - start > 18u64 || goes_on(src[at]) { return (0i64, 0u64) }
+    (if negative { 0i64 - value } else { value }, at)
+}

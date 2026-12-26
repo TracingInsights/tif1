@@ -1039,6 +1039,7 @@ fn spline_shared(
 ) -> Vec<f64> {
     cache.resize_with(sizes.len(), || None);
     let mut out = Vec::with_capacity(points.len());
+    let mut yd: Vec<f64> = Vec::new();
     let mut start = 0usize;
     for (lap, &size) in sizes.iter().enumerate() {
         let stop = start + size as usize;
@@ -1063,13 +1064,13 @@ fn spline_shared(
             cache[lap] = Some((on, key, basis));
         }
         let Some((rows, _, basis)) = &cache[lap] else { unreachable!() };
-        let mut yd: Vec<f64> = Vec::with_capacity(rows.len() + 2);
+        yd.clear();
         yd.extend(pad[0].map(|(_, v)| v));
         yd.extend(rows.iter().map(|&r| values[r as usize]));
         yd.extend(pad[1].map(|(_, v)| v));
         let first = out.len();
         out.resize(first + off.len(), 0.0);
-        timed!("b.eval", basis.evaluate(&yd, &mut out[first..]));
+        timed!("b.eval", basis.evaluate(&mut yd, &mut out[first..]));
     }
     for v in out.iter_mut() {
         if v.is_nan() {

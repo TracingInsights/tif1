@@ -1,0 +1,1 @@
+Package { name: "lapjson", ffi: Ffi { symbols: ["lap_*"] } }

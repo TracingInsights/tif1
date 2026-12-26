@@ -1,0 +1,400 @@
+/// The byte work of `native/src/telfile.rs` in Blood, loop for loop, and the zstd decoder of Blood's std.
+///
+/// A plan is rows of eight i64: `op, dtype, offset, count, order, n, at, on` (`bench.py` writes them,
+/// `rust/src/lib.rs` reads the same rows). An export returns a positive number, -1 for refused input,
+/// and 0 after a trap (`blood_last_trap_code()` says which).
+namespace planes
+
+pub struct Refused { why: u64 }
+
+const MAGNITUDE: i64 = 0x7FFF_FFFF_FFFF_FFFF
+const F8: i64 = 8
+/// |i1 |u1 <i2 <u2 <i4 <u4 <i8 <u8 <f8
+const WIDTHS: [u64; 9] = [1, 1, 2, 2, 4, 4, 8, 8, 8]
+
+priv fn is_signed(dtype: i64) -> bool { dtype == 0 || dtype == 2 || dtype == 4 || dtype == 6 }
+priv fn is_unsigned(dtype: i64) -> bool { dtype == 1 || dtype == 3 || dtype == 5 || dtype == 7 }
+
+// -- the shipped loops, into memory that is there already --------------------------------------------
+
+@overflow(wrap)
+priv fn plane_or(plane: [u8], shift: u64, mut out: [u64]) {
+    let n = std.num.min(plane.len(), out.len())
+    for i in 0..n {
+        out[i] = out[i] | (plane[i].to_u64() << shift)
+    }
+}
+
+priv fn widen(plane: [u8], mut out: [u64]) {
+    let n = std.num.min(plane.len(), out.len())
+    for i in 0..n { out[i] = plane[i].to_u64() }
+}
+
+/// `gather::<W>`: one pass per byte plane. `out` is zero.
+priv fn gather(planes: [u8], width: u64, count: u64, mut out: [u64]) {
+    for b in 0..width {
+        plane_or(planes[b * count..(b + 1) * count], 8 * b, mut out)
+    }
+}
+
+/// `gather` in one pass over the values, all planes at once (not the shipped loop).
+@overflow(wrap)
+priv fn gather_once(planes: [u8], width: u64, count: u64, mut out: [u64]) {
+    if out.len() < count { return }
+    if width == 2 {
+        let p0 = planes[0..count]
+        let p1 = planes[count..2 * count]
+        for i in 0..count { out[i] = p0[i].to_u64() | (p1[i].to_u64() << 8) }
+    } else if width == 4 {
+        let p0 = planes[0..count]
+        let p1 = planes[count..2 * count]
+        let p2 = planes[2 * count..3 * count]
+        let p3 = planes[3 * count..4 * count]
+        for i in 0..count {
+            out[i] = p0[i].to_u64() | (p1[i].to_u64() << 8) | (p2[i].to_u64() << 16) | (p3[i].to_u64() << 24)
+        }
+    } else {
+        let p0 = planes[0..count]
+        let p1 = planes[count..2 * count]
+        let p2 = planes[2 * count..3 * count]
+        let p3 = planes[3 * count..4 * count]
+        let p4 = planes[4 * count..5 * count]
+        let p5 = planes[5 * count..6 * count]
+        let p6 = planes[6 * count..7 * count]
+        let p7 = planes[7 * count..8 * count]
+        for i in 0..count {
+            out[i] = p0[i].to_u64() | (p1[i].to_u64() << 8) | (p2[i].to_u64() << 16) | (p3[i].to_u64() << 24)
+                | (p4[i].to_u64() << 32) | (p5[i].to_u64() << 40) | (p6[i].to_u64() << 48) | (p7[i].to_u64() << 56)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn undelta(mut bits: [u64], width: u64, order: i64) {
+    let mask: u64 = if width == 8 { std.u64.MAX } else { (1u64 << (8 * width)) - 1 }
+    for i in 0..bits.len() {
+        let c = bits[i]
+        bits[i] = (c >> 1) ^ ((0u64 - (c & 1)) & mask)
+    }
+    for _ in 0..order {
+        let sum: u64 = 0
+        for i in 0..bits.len() {
+            sum = (sum + bits[i]) & mask
+            bits[i] = sum
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn from_ordered(mut bits: [u64]) {
+    for i in 0..bits.len() {
+        let key = bits[i].to_i64()
+        bits[i] = (key ^ ((key >> 63) & MAGNITUDE)).to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn signed_into(bits: [u64], shift: u64, mut out: [i64]) {
+    let n = std.num.min(bits.len(), out.len())
+    for i in 0..n { out[i] = (bits[i] << shift).to_i64() >> shift.to_i64() }
+}
+
+@overflow(wrap)
+priv fn signed_f64_into(bits: [u64], shift: u64, mut out: [f64]) {
+    let n = std.num.min(bits.len(), out.len())
+    for i in 0..n { out[i] = ((bits[i] << shift).to_i64() >> shift.to_i64()).to_f64() }
+}
+
+@overflow(wrap)
+priv fn unpack_into(bits: [u64], mut out: [u8]) {
+    for i in 0..out.len() {
+        let at = i / 8
+        out[i] = if at < bits.len() { ((bits[at] >> (7 - i % 8)) & 1).to_u8() } else { 0u8 }
+    }
+}
+
+/// `split_rows`: the rows where the mask is 1 and the others, without branches.
+@overflow(wrap)
+priv fn split_into(mask: [u8], mut on: [i64], mut off: [i64]) -> u64 {
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..mask.len() {
+        on[a] = i.to_i64()
+        off[b] = i.to_i64()
+        let m = mask[i].to_u64()
+        a = a + m
+        b = b + (1 - m)
+    }
+    a
+}
+
+priv fn scatter(mut out: [f64], rows: [i64], values: [f64]) {
+    let n = std.num.min(rows.len(), values.len())
+    for k in 0..n { out[rows[k].to_u64()] = values[k] }
+}
+
+// -- with a Vec per step, as telfile.rs has them -----------------------------------------------------
+
+/// `how`: 0 = the shipped loops, 1 = `gather_once`, 2 = `Vec.from_fn` where Rust collects (no zeros first).
+priv fn buffer(how: u64, dtype: i64, offset: i64, count: i64, order: i64, body: [u8]) -> Vec<u64> fails { Refused } {
+    if order < 0 || order > 2 { fail Refused { why: 1 } }
+    if dtype < 0 || dtype > F8 { fail Refused { why: 2 } }
+    if offset < 0 || count < 0 { fail Refused { why: 3 } }
+    let width = WIDTHS[dtype.to_u64()]
+    let n = count.to_u64()
+    let from = offset.to_u64()
+    // no product or sum that can overflow
+    if from > body.len() || n > (body.len() - from) / width { fail Refused { why: 3 } }
+    let planes = body[from..from + n * width]
+    if how == 2 && width == 1 && order == 0 { return Vec.from_fn(n) { i => planes[i].to_u64() } }
+    let bits: Vec<u64> = Vec.filled(n, 0u64)
+    if width == 1 {
+        widen(planes, mut bits.view_of_mut())
+    } else if how == 1 {
+        gather_once(planes, width, n, mut bits.view_of_mut())
+    } else {
+        gather(planes, width, n, mut bits.view_of_mut())
+    }
+    if order > 0 {
+        undelta(mut bits.view_of_mut(), width, order)
+        if dtype == F8 { from_ordered(mut bits.view_of_mut()) }
+    }
+    bits
+}
+
+@overflow(wrap)
+priv fn to_i64(how: u64, dtype: i64, bits: [u64]) -> Vec<i64> fails { Refused } {
+    if how == 2 && is_signed(dtype) {
+        let shift = 64 - 8 * WIDTHS[dtype.to_u64()]
+        return Vec.from_fn(bits.len()) { i => (bits[i] << shift).to_i64() >> shift.to_i64() }
+    }
+    let out: Vec<i64> = Vec.filled(bits.len(), 0i64)
+    if is_signed(dtype) {
+        signed_into(bits, 64 - 8 * WIDTHS[dtype.to_u64()], mut out.view_of_mut())
+    } else if is_unsigned(dtype) {
+        signed_into(bits, 0, mut out.view_of_mut())
+    } else {
+        fail Refused { why: 4 }
+    }
+    out
+}
+
+priv fn unsigned_f64_into(bits: [u64], mut out: [f64]) {
+    let n = std.num.min(bits.len(), out.len())
+    for i in 0..n { out[i] = bits[i].to_f64() }
+}
+
+@overflow(wrap)
+priv fn ints_to_f64(how: u64, dtype: i64, bits: [u64]) -> Vec<f64> fails { Refused } {
+    if how == 2 && is_signed(dtype) {
+        let shift = 64 - 8 * WIDTHS[dtype.to_u64()]
+        return Vec.from_fn(bits.len()) { i => ((bits[i] << shift).to_i64() >> shift.to_i64()).to_f64() }
+    }
+    let out: Vec<f64> = Vec.filled(bits.len(), 0.0)
+    if is_signed(dtype) {
+        signed_f64_into(bits, 64 - 8 * WIDTHS[dtype.to_u64()], mut out.view_of_mut())
+    } else if is_unsigned(dtype) {
+        unsigned_f64_into(bits, mut out.view_of_mut())
+    } else {
+        fail Refused { why: 4 }
+    }
+    out
+}
+
+// -- what a row leaves behind: a copy in `out`, or three values of it --------------------------------
+
+priv fn leave_u64(values: [u64], mut out: [u64], at: u64) -> u64 {
+    let n = values.len()
+    if out.len() > 0 { for i in 0..n { out[at + i] = values[i] } }
+    if n == 0 { 0 } else { values[0] ^ values[n / 2] ^ values[n - 1] }
+}
+priv fn leave_i64(values: [i64], mut out: [u64], at: u64) -> u64 {
+    let n = values.len()
+    if out.len() > 0 { for i in 0..n { out[at + i] = values[i].to_u64() } }
+    if n == 0 { 0 } else { (values[0] ^ values[n / 2] ^ values[n - 1]).to_u64() }
+}
+priv fn leave_f64(values: [f64], mut out: [u64], at: u64) -> u64 {
+    let n = values.len()
+    if out.len() > 0 { for i in 0..n { out[at + i] = values[i].to_bits() } }
+    if n == 0 { 0 } else { values[0].to_bits() ^ values[n / 2].to_bits() ^ values[n - 1].to_bits() }
+}
+priv fn leave_u8(values: [u8], mut out: [u64], at: u64) -> u64 {
+    let n = values.len()
+    if out.len() > 0 { for i in 0..n { out[at + i] = values[i].to_u64() } }
+    if n == 0 { 0 } else { (values[0] ^ values[n / 2] ^ values[n - 1]).to_u64() }
+}
+
+priv fn step(how: u64, body: [u8], row: [i64], masks: [u8], vals: [f64], mut out: [u64]) -> u64 fails { Refused } {
+    let op = row[0]
+    let dtype = row[1]
+    let at = row[6].to_u64()
+    if op >= 1 && op <= 5 {
+        let bits = buffer(how, dtype, row[2], row[3], row[4], body)?
+        if op == 1 {
+            let ints = to_i64(how, dtype, bits)?
+            return leave_i64(ints, mut out, at)
+        }
+        if op == 2 {
+            let floats = ints_to_f64(how, dtype, bits)?
+            return leave_f64(floats, mut out, at)
+        }
+        if op == 3 {
+            if dtype != F8 { fail Refused { why: 5 } }
+            return leave_u64(bits, mut out, at)
+        }
+        if op == 4 {
+            if !is_unsigned(dtype) { fail Refused { why: 6 } }
+            return leave_u64(bits, mut out, at)
+        }
+        if dtype != 1 { fail Refused { why: 7 } }
+        let flags: Vec<u8> = Vec.filled(row[5].to_u64(), 0u8)
+        unpack_into(bits, mut flags.view_of_mut())
+        return leave_u8(flags, mut out, at)
+    }
+    if op != 6 && op != 7 { fail Refused { why: 8 } }
+    let n = row[5].to_u64()
+    let from = row[2].to_u64()
+    let on: Vec<i64> = Vec.filled(n, 0i64)
+    let off: Vec<i64> = Vec.filled(n, 0i64)
+    let a = split_into(masks[from..from + n], mut on.view_of_mut(), mut off.view_of_mut())
+    on.truncate(a)
+    off.truncate(n - a)
+    if op == 7 {
+        return leave_i64(on, mut out, at) ^ leave_i64(off, mut out, at + a)
+    }
+    let values = vals[from..from + n]
+    let column: Vec<f64> = Vec.filled(n, 0.0)
+    scatter(mut column.view_of_mut(), on, values[0..a])
+    scatter(mut column.view_of_mut(), off, values[a..n])
+    leave_f64(column, mut out, at)
+}
+
+priv fn run_rows(how: u64, body: [u8], plan: [i64], masks: [u8], vals: [f64], mut out: [u64]) -> i64 {
+    let left: u64 = 0
+    for r in 0..plan.len() / 8 {
+        let got = try { step(how, body, plan[r * 8..r * 8 + 8], masks, vals, mut out)? } catch { Refused { .. } => { return -1 } }
+        left = left ^ got
+    }
+    (left >> 2).to_i64() + 1
+}
+
+/// Runs the rows as `decode` does: every step has a `Vec` of its own.
+@export("planes_run")
+pub fn run(body: [u8], plan: [i64], masks: [u8], vals: [f64], mut out: [u64]) -> i64 {
+    run_rows(0, body, plan, masks, vals, mut out)
+}
+@export("planes_run_once")
+pub fn run_once(body: [u8], plan: [i64], masks: [u8], vals: [f64], mut out: [u64]) -> i64 {
+    run_rows(1, body, plan, masks, vals, mut out)
+}
+@export("planes_run_fill")
+pub fn run_fill(body: [u8], plan: [i64], masks: [u8], vals: [f64], mut out: [u64]) -> i64 {
+    run_rows(2, body, plan, masks, vals, mut out)
+}
+
+// -- one kernel at a time, into the caller's memory --------------------------------------------------
+
+priv fn zero(mut out: [u64]) { for i in 0..out.len() { out[i] = 0 } }
+
+@overflow(wrap)
+priv fn signed_word_into(bits: [u64], shift: u64, mut out: [u64]) {
+    let n = std.num.min(bits.len(), out.len())
+    for i in 0..n { out[i] = ((bits[i] << shift).to_i64() >> shift.to_i64()).to_u64() }
+}
+
+@overflow(wrap)
+priv fn signed_f64_word_into(bits: [u64], shift: u64, mut out: [u64]) {
+    let n = std.num.min(bits.len(), out.len())
+    for i in 0..n { out[i] = ((bits[i] << shift).to_i64() >> shift.to_i64()).to_f64().to_bits() }
+}
+
+@overflow(wrap)
+priv fn unpack_word_into(bits: [u64], mut out: [u64]) {
+    for i in 0..out.len() {
+        let at = i / 8
+        out[i] = if at < bits.len() { (bits[at] >> (7 - i % 8)) & 1 } else { 0u64 }
+    }
+}
+
+priv fn scatter_word(mut out: [u64], rows: [i64], values: [f64]) {
+    let n = std.num.min(rows.len(), values.len())
+    for k in 0..n { out[rows[k].to_u64()] = values[k].to_bits() }
+}
+
+@export("planes_kernels")
+pub fn kernels(body: [u8], plan: [i64], bits: [u64], masks: [u8], vals: [f64], mut spare: [i64], mut out: [u64]) -> i64 {
+    for r in 0..plan.len() / 8 {
+        let row = plan[r * 8..r * 8 + 8]
+        let op = row[0]
+        let from = row[2].to_u64()
+        let count = row[3].to_u64()
+        let at = row[6].to_u64()
+        let width = WIDTHS[row[1].to_u64()]
+        if op == 20 || op == 21 || op == 27 {
+            let planes = body[from..from + count * width]
+            if width == 1 {
+                widen(planes, mut out[at..at + count])
+            } else if op == 27 {
+                gather_once(planes, width, count, mut out[at..at + count])
+            } else {
+                zero(mut out[at..at + count])
+                gather(planes, width, count, mut out[at..at + count])
+            }
+            if op == 21 { undelta(mut out[at..at + count], width, row[4]) }
+        } else if op == 22 {
+            signed_word_into(bits[from..from + count], 64 - 8 * width, mut out[at..at + count])
+        } else if op == 23 {
+            signed_f64_word_into(bits[from..from + count], 64 - 8 * width, mut out[at..at + count])
+        } else if op == 24 {
+            unpack_word_into(bits[from..from + count], mut out[at..at + row[5].to_u64()])
+        } else if op == 25 || op == 28 {
+            let n = row[5].to_u64()
+            out[at] = split_spare(masks[from..from + n], mut spare)
+        } else if op == 26 || op == 29 {
+            scatter_word(mut out[at..at + row[5].to_u64()], spare[from..from + count], vals[from..from + count])
+        } else {
+            return -1
+        }
+    }
+    1
+}
+
+/// `split_into` with the two lists in the halves of one buffer: a function has one `mut` view of it.
+@overflow(wrap)
+priv fn split_spare(mask: [u8], mut both: [i64]) -> u64 {
+    let n = mask.len()
+    let a: u64 = 0
+    let b: u64 = n
+    for i in 0..n {
+        both[a] = i.to_i64()
+        both[b] = i.to_i64()
+        let m = mask[i].to_u64()
+        a = a + m
+        b = b + (1 - m)
+    }
+    a
+}
+
+// -- zstd: std.compress.zstd --------------------------------------------------------------------------
+
+/// Decodes the frames one after the other, one scratch and one `Vec` for all of them. Frame `i` ends at
+/// `ends[i]` in `input`; its output goes to `starts[i]..starts[i + 1]` of `out`, or stays in the `Vec`
+/// when `out` is empty. `sizes[i]` gets the bytes, or -1.
+@export("planes_zstd")
+pub fn zstd(input: [u8], ends: [i64], starts: [i64], mut out: [u8], mut sizes: [i64]) -> i64 {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let raw: Vec<u8> = []
+    let from: u64 = 0
+    for i in 0..ends.len() {
+        let end = ends[i].to_u64()
+        let start = starts[i].to_u64()
+        let room = starts[i + 1].to_u64() - start
+        raw.clear()
+        sizes[i] = try {
+            std.compress.zstd.decompress_with_scratch_into(input[from..end], room, mut scratch, mut raw)?.to_i64()
+        } catch { _ => -1i64 }
+        if sizes[i] > 0 && out.len() > 0 { let _ = std.slice.copy_bytes(mut out[start..start + raw.len()], raw) }
+        from = end
+    }
+    1
+}

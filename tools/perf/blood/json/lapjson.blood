@@ -1,0 +1,545 @@
+/// The lap JSON decoder of `native/src/lib.rs` in Blood: every channel is written straight into the
+/// caller's buffers. `rust/src/flat.rs` is the same code in Rust and `rust/src/lib.rs` documents the
+/// output rows. The floats are parsed by `own_float`, or by the standard library (`OWN` in `float.blood`).
+namespace lapjson
+
+@derive(Copy)
+pub struct Bad { at: u64 }
+
+/// Next free element of each buffer.
+@derive(Copy)
+pub struct Cur { ni: u64, nf: u64, nc: u64, ns: u64, nt: u64, rows: u64 }
+
+/// Unescaped bytes of a string (a range of the source, or of the free part of `text`), and the
+/// position after its closing quote.
+@derive(Copy)
+pub struct Text { escaped: bool, from: u64, to: u64, end: u64 }
+
+/// `kind, a, b, c, d` of a table row and the position after the value.
+@derive(Copy)
+pub struct Cells { kind: i64, a: i64, b: i64, c: i64, d: i64, end: u64 }
+
+pub const NAN_BITS: u64 = 0x7ff8000000000000u64
+pub const NONE: [u8; 4] = b"None"
+pub const NULL: [u8; 4] = b"null"
+pub const TRUE: [u8; 4] = b"true"
+pub const FALSE: [u8; 5] = b"false"
+
+/// 0 is no token of JSON: the end of the input is refused like a wrong byte.
+@inline(always)
+fn at(src: [u8], pos: u64) -> u8 {
+    if pos < src.len() { src[pos] } else { 0u8 }
+}
+
+@inline(always) @overflow(wrap)
+fn skip_ws(src: [u8], start: u64) -> u64 {
+    let pos: u64 = start
+    while true {
+        let b = at(src, pos)
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { break }
+        pos = pos + 1
+    }
+    pos
+}
+
+@inline(always) @overflow(wrap)
+fn is_digit(b: u8) -> bool { (b - 48u8) <= 9u8 }
+
+@inline(always) @overflow(wrap)
+fn same(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+fn word(src: [u8], pos: u64, want: [u8]) -> bool {
+    let end = pos + want.len()
+    end <= src.len() && same(src[pos..end], want)
+}
+
+/// Is `key` one of the names, which are separated by newlines?
+@overflow(wrap)
+fn has(names: [u8], key: [u8]) -> bool {
+    if key.len() == 0 { return false }
+    let from: u64 = 0
+    let n = names.len()
+    for i in 0..=n {
+        if i == n || names[i] == '\n' {
+            if same(names[from..i], key) { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// End of the number token at `start`, and whether it holds only a sign and digits.
+@inline(always) @overflow(wrap)
+fn number_end(src: [u8], start: u64) -> (u64, bool) fails { Bad } {
+    let pos: u64 = start
+    let is_int = true
+    if at(src, pos) == '-' { pos = pos + 1 }
+    let digits = pos
+    while true {
+        let b = at(src, pos)
+        if !is_digit(b) {
+            if b != '.' && b != 'e' && b != 'E' && b != '+' && b != '-' { break }
+            is_int = false
+        }
+        pos = pos + 1
+    }
+    if pos == digits { fail Bad { at: pos } }
+    (pos, is_int)
+}
+
+@cold
+fn long_int(token: [u8]) -> (bool, i64) {
+    try { (true, std.num.parse_i64_bytes(token)?) } catch {
+        std.Malformed { .. } => (false, 0i64),
+        std.Overflow {} => (false, 0i64),
+    }
+}
+
+/// The value of a sign and digits, and whether it fits.
+@inline(always) @overflow(wrap)
+fn int_value(token: [u8]) -> (bool, i64) {
+    let negative = token[0u64] == '-'
+    let from: u64 = if negative { 1u64 } else { 0u64 }
+    let n = token.len()
+    if n - from > 18u64 { return long_int(token) }
+    let value: i64 = 0
+    for i in from..n {
+        value = value * 10i64 + (token[i] - 48u8).to_i64()
+    }
+    (true, if negative { 0i64 - value } else { value })
+}
+
+@inline(always)
+fn float(token: [u8]) -> f64 fails { Bad } {
+    if OWN { return own_float(token)? }
+    try { std.num.parse_f64_bytes(token)? } catch { std.Malformed { at } => fail Bad { at } }
+}
+
+/// The string whose opening quote is before `start`.
+@inline(always) @overflow(wrap)
+fn string(src: [u8], start: u64, mut text: [u8], nt: u64) -> Text fails { Bad } {
+    let pos: u64 = start
+    while pos < src.len() {
+        let b = src[pos]
+        if b == '"' { return Text { escaped: false, from: start, to: pos, end: pos + 1 } }
+        if b == '\\' { return escaped(src, start, pos, mut text, nt)? }
+        pos = pos + 1
+    }
+    fail Bad { at: pos }
+}
+
+@inline(always) @overflow(wrap)
+fn copy(from: [u8], mut to: [u8], start: u64) {
+    for i in 0..from.len() { to[start + i] = from[i] }
+}
+
+@overflow(wrap)
+fn hex(b: u8) -> u32 fails { Bad } {
+    if is_digit(b) { return (b - 48u8).to_u32() }
+    let low = b | 32u8
+    if low < 'a' || low > 'f' { fail Bad { at: 0 } }
+    (low - 87u8).to_u32()
+}
+
+@cold @overflow(wrap)
+fn escaped(src: [u8], start: u64, stop: u64, mut text: [u8], nt: u64) -> Text fails { Bad } {
+    let n = src.len()
+    let pos: u64 = stop
+    let to: u64 = nt + (stop - start)
+    copy(src[start..stop], mut text, nt)
+    while pos < n {
+        let b = src[pos]
+        pos = pos + 1
+        if b == '"' { return Text { escaped: true, from: nt, to, end: pos } }
+        let put = b
+        if b == '\\' {
+            if pos >= n { fail Bad { at: pos } }
+            let esc = src[pos]
+            pos = pos + 1
+            if esc == '"' || esc == '\\' || esc == '/' { put = esc }
+            else if esc == 'b' { put = 8u8 }
+            else if esc == 'f' { put = 12u8 }
+            else if esc == 'n' { put = 10u8 }
+            else if esc == 'r' { put = 13u8 }
+            else if esc == 't' { put = 9u8 }
+            else if esc == 'u' {
+                if pos + 4 > n { fail Bad { at: pos } }
+                let code: u32 = 0
+                // Rust's `from_str_radix` takes a leading plus.
+                let first: u64 = if src[pos] == '+' { 1u64 } else { 0u64 }
+                for i in first..4 { code = code * 16u32 + hex(src[pos + i])? }
+                pos = pos + 4
+                if code >= 0xd800u32 && code <= 0xdfffu32 { fail Bad { at: pos } }
+                if code < 0x80u32 {
+                    text[to] = code.to_u8()
+                    to = to + 1
+                } else if code < 0x800u32 {
+                    text[to] = (0xc0u32 | (code >> 6u32)).to_u8()
+                    text[to + 1] = (0x80u32 | (code & 63u32)).to_u8()
+                    to = to + 2
+                } else {
+                    text[to] = (0xe0u32 | (code >> 12u32)).to_u8()
+                    text[to + 1] = (0x80u32 | ((code >> 6u32) & 63u32)).to_u8()
+                    text[to + 2] = (0x80u32 | (code & 63u32)).to_u8()
+                    to = to + 3
+                }
+                continue
+            } else { fail Bad { at: pos } }
+        }
+        text[to] = put
+        to = to + 1
+    }
+    fail Bad { at: pos }
+}
+
+/// Copies a string into `text` (it is there already when it had escapes) and checks its UTF-8.
+/// Returns its length.
+@overflow(wrap)
+fn keep(src: [u8], t: Text, mut text: [u8], mut cur: Cur) -> u64 fails { Bad } {
+    let len = t.to - t.from
+    let from = cur.nt
+    if !t.escaped { copy(src[t.from..t.to], mut text, from) }
+    if !std.bytes.is_valid_utf8(text[from..from + len]) { fail Bad { at: t.from } }
+    cur.nt = from + len
+    len
+}
+
+@overflow(wrap)
+fn push_str(mut strs: [i64], mut cur: Cur, from: i64, len: u64) {
+    strs[2 * cur.ns] = from
+    strs[2 * cur.ns + 1] = len.to_i64()
+    cur.ns = cur.ns + 1
+}
+
+@overflow(wrap)
+fn keep_none(mut text: [u8], mut strs: [i64], mut cur: Cur) {
+    copy(NONE, mut text, cur.nt)
+    push_str(mut strs, mut cur, cur.nt.to_i64(), 4u64)
+    cur.nt = cur.nt + 4
+}
+
+/// The `count` sentinels before the first string, marked in `codes`: -1 null, -2 `"None"`.
+@overflow(wrap)
+fn sentinels(count: u64, encode: bool, mut codes: [i32], mut text: [u8], mut strs: [i64], mut cur: Cur) {
+    let first = cur.nc
+    let kept = false
+    for i in first..first + count {
+        if codes[i] == -1i32 {
+            if !encode { push_str(mut strs, mut cur, -1i64, 0u64) }
+        } else if encode {
+            if !kept { keep_none(mut text, mut strs, mut cur) }
+            kept = true
+            codes[i] = 0i32
+        } else {
+            keep_none(mut text, mut strs, mut cur)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn is_category(src: [u8], t: Text, text: [u8], strs: [i64], i: u64) -> bool {
+    let from = strs[2 * i].to_u64()
+    let len = strs[2 * i + 1].to_u64()
+    if t.to - t.from != len { return false }
+    if t.escaped { same(text[t.from..t.to], text[from..from + len]) }
+    else { same(src[t.from..t.to], text[from..from + len]) }
+}
+
+/// Code of a category that is not the previous one; a new one is added.
+@inline(never) @overflow(wrap)
+fn category(
+    src: [u8], t: Text, first: u64, mut index: Map<Vec<u8>, i32>, mut text: [u8],
+    mut strs: [i64], mut cur: Cur,
+) -> i32 fails { Bad } {
+    let known = cur.ns - first
+    if known > 32 {
+        let key: Vec<u8> = if t.escaped { text[t.from..t.to].to_vec() } else { src[t.from..t.to].to_vec() }
+        if index.get_view(key) is .Some(code) { return code.to_owned() }
+    } else {
+        for i in first..cur.ns {
+            if is_category(src, t, text, strs, i) { return (i - first).to_i32() }
+        }
+    }
+    let from = cur.nt
+    let len = keep(src, t, mut text, mut cur)?
+    push_str(mut strs, mut cur, from.to_i64(), len)
+    if known == 32 {
+        for i in first..cur.ns {
+            let a = strs[2 * i].to_u64()
+            index.insert(text[a..a + strs[2 * i + 1].to_u64()].to_vec(), (i - first).to_i32())
+        }
+    } else if known > 32 {
+        index.insert(text[from..from + len].to_vec(), known.to_i32())
+    }
+    known.to_i32()
+}
+
+/// The `count` ints from `i0` as floats from `f0`.
+@overflow(wrap)
+fn widen(ints: [i64], i0: u64, mut floats: [f64], f0: u64, count: u64) {
+    for i in 0..count { floats[f0 + i] = ints[i0 + i].to_f64() }
+}
+
+/// An array whose bracket is before `start`.
+@inline(never) @overflow(wrap)
+fn array(
+    src: [u8], start: u64, numeric: bool, encode: bool, mut ints: [i64], mut floats: [f64],
+    mut codes: [i32], mut strs: [i64], mut text: [u8], mut cur: Cur,
+) -> Cells fails { Bad } {
+    let pos: u64 = skip_ws(src, start)
+    if at(src, pos) == ']' { return Cells { kind: 5, a: 0, b: 0, c: 0, d: 0, end: pos + 1 } }
+    let i0 = cur.ni
+    let f0 = cur.nf
+    let c0 = cur.nc
+    let s0 = cur.ns
+    let count: u64 = 0
+    // 0 ints, 1 floats, 2 strings
+    let mode: u64 = 0
+    let numeric_seen = false
+    let last: i32 = -1
+    let index: Map<Vec<u8>, i32> = Map.new()
+    while true {
+        pos = skip_ws(src, pos)
+        let b = at(src, pos)
+        if DIRECT && mode < 2 && (is_digit(b) || b == '-') {
+            let end: u64 = 0
+            if mode == 1 {
+                let (value, stop) = direct(src, pos)
+                if stop != 0u64 { floats[f0 + count] = value }
+                end = stop
+            } else {
+                let (value, stop) = direct_int(src, pos)
+                if stop != 0u64 { ints[i0 + count] = value }
+                end = stop
+            }
+            if end != 0u64 {
+                numeric_seen = true
+                count = count + 1
+                pos = skip_ws(src, end)
+                let after = at(src, pos)
+                if after == ']' { break }
+                if after != ',' { fail Bad { at: pos } }
+                pos = pos + 1
+                continue
+            }
+        }
+        if is_digit(b) || b == '-' {
+            let (end, is_int) = number_end(src, pos)?
+            let token: [u8] = src[pos..end]
+            pos = end
+            numeric_seen = true
+            if mode == 1 {
+                floats[f0 + count] = float(token)?
+            } else if mode == 0 {
+                let (fits, value) = if is_int { int_value(token) } else { (false, 0i64) }
+                if fits {
+                    ints[i0 + count] = value
+                } else {
+                    widen(ints, i0, mut floats, f0, count)
+                    mode = 1
+                    floats[f0 + count] = float(token)?
+                }
+            } else {
+                fail Bad { at: pos }
+            }
+        } else if b == '"' {
+            let t = string(src, pos + 1, mut text, cur.nt)?
+            pos = t.end
+            if mode == 2 && encode {
+                if last < 0i32 || !is_category(src, t, text, strs, s0 + last.to_u64()) {
+                    last = category(src, t, s0, mut index, mut text, mut strs, mut cur)?
+                }
+                codes[c0 + count] = last
+            } else if mode == 2 {
+                let from = cur.nt
+                let len = keep(src, t, mut text, mut cur)?
+                push_str(mut strs, mut cur, from.to_i64(), len)
+            } else if (if t.escaped { same(text[t.from..t.to], NONE) } else { same(src[t.from..t.to], NONE) }) {
+                if mode == 0 {
+                    widen(ints, i0, mut floats, f0, count)
+                    mode = 1
+                }
+                if !numeric_seen { codes[c0 + count] = -2i32 }
+                floats[f0 + count] = std.f64.from_bits(NAN_BITS)
+            } else {
+                if numeric_seen { fail Bad { at: pos } }
+                mode = 2
+                let raw = t
+                let held: Vec<u8> = if t.escaped { text[t.from..t.to].to_vec() } else { [] }
+                sentinels(count, encode, mut codes, mut text, mut strs, mut cur)
+                if t.escaped {
+                    // The free part of `text` begins behind the sentinels now.
+                    copy(held, mut text, cur.nt)
+                    raw = Text { escaped: true, from: cur.nt, to: cur.nt + held.len(), end: t.end }
+                }
+                if encode {
+                    last = category(src, raw, s0, mut index, mut text, mut strs, mut cur)?
+                    codes[c0 + count] = last
+                } else {
+                    let from = cur.nt
+                    let len = keep(src, raw, mut text, mut cur)?
+                    push_str(mut strs, mut cur, from.to_i64(), len)
+                }
+            }
+        } else if b == 'n' && word(src, pos, NULL) {
+            pos = pos + 4
+            if mode == 2 {
+                if encode { codes[c0 + count] = -1i32 } else { push_str(mut strs, mut cur, -1i64, 0u64) }
+            } else {
+                if mode == 0 {
+                    widen(ints, i0, mut floats, f0, count)
+                    mode = 1
+                }
+                if !numeric_seen { codes[c0 + count] = -1i32 }
+                floats[f0 + count] = std.f64.from_bits(NAN_BITS)
+            }
+        } else {
+            fail Bad { at: pos }
+        }
+        count = count + 1
+        pos = skip_ws(src, pos)
+        let after = at(src, pos)
+        if after == ']' { break }
+        if after != ',' { fail Bad { at: pos } }
+        pos = pos + 1
+    }
+    if mode == 1 && !numeric_seen && !numeric {
+        sentinels(count, encode, mut codes, mut text, mut strs, mut cur)
+        mode = 2
+    }
+    let n = count.to_i64()
+    let end = pos + 1
+    if mode == 0 {
+        cur.ni = i0 + count
+        return Cells { kind: 1, a: i0.to_i64(), b: n, c: 0, d: 0, end }
+    }
+    if mode == 1 {
+        cur.nf = f0 + count
+        return Cells { kind: 2, a: f0.to_i64(), b: n, c: 0, d: 0, end }
+    }
+    if encode {
+        cur.nc = c0 + count
+        return Cells { kind: 3, a: c0.to_i64(), b: n, c: s0.to_i64(), d: (cur.ns - s0).to_i64(), end }
+    }
+    Cells { kind: 4, a: 0, b: 0, c: s0.to_i64(), d: n, end }
+}
+
+@overflow(wrap)
+fn scalar(src: [u8], pos: u64, mut text: [u8], mut cur: Cur) -> Cells fails { Bad } {
+    let b = at(src, pos)
+    if b == '"' {
+        let t = string(src, pos + 1, mut text, cur.nt)?
+        let from = cur.nt
+        let len = keep(src, t, mut text, mut cur)?
+        return Cells { kind: 6, a: from.to_i64(), b: len.to_i64(), c: 0, d: 0, end: t.end }
+    }
+    if b == '-' || is_digit(b) {
+        let (end, is_int) = number_end(src, pos)?
+        let token: [u8] = src[pos..end]
+        if is_int {
+            let (fits, value) = int_value(token)
+            if fits { return Cells { kind: 7, a: value, b: 0, c: 0, d: 0, end } }
+        }
+        return Cells { kind: 8, a: float(token)?.to_bits().to_i64(), b: 0, c: 0, d: 0, end }
+    }
+    if word(src, pos, TRUE) { return Cells { kind: 9, a: 1, b: 0, c: 0, d: 0, end: pos + 4 } }
+    if word(src, pos, FALSE) { return Cells { kind: 9, a: 0, b: 0, c: 0, d: 0, end: pos + 5 } }
+    if word(src, pos, NULL) { return Cells { kind: 10, a: 0, b: 0, c: 0, d: 0, end: pos + 4 } }
+    fail Bad { at: pos }
+}
+
+@overflow(wrap)
+fn put_row(mut table: [i64], row: u64, key_at: i64, key_len: i64, c: Cells, parent: i64) {
+    let t = 8 * row
+    table[t] = c.kind
+    table[t + 1] = key_at
+    table[t + 2] = key_len
+    table[t + 3] = c.a
+    table[t + 4] = c.b
+    table[t + 5] = c.c
+    table[t + 6] = c.d
+    table[t + 7] = parent
+}
+
+/// The members of an object whose brace is before `start`; returns the position after it.
+@overflow(wrap)
+fn object(
+    src: [u8], start: u64, parent: i64, numeric: [u8], dict: [u8], mut ints: [i64], mut floats: [f64],
+    mut codes: [i32], mut strs: [i64], mut text: [u8], mut table: [i64], mut cur: Cur,
+) -> u64 fails { Bad } {
+    let pos: u64 = skip_ws(src, start)
+    if at(src, pos) == '}' { return pos + 1 }
+    while true {
+        pos = skip_ws(src, pos)
+        if at(src, pos) != '"' { fail Bad { at: pos } }
+        let t = string(src, pos + 1, mut text, cur.nt)?
+        let key_at = cur.nt
+        let key_len = keep(src, t, mut text, mut cur)?
+        pos = skip_ws(src, t.end)
+        if at(src, pos) != ':' { fail Bad { at: pos } }
+        pos = skip_ws(src, pos + 1)
+        let row = cur.rows
+        cur.rows = row + 1
+        let cells = Cells { kind: 0, a: 0, b: 0, c: 0, d: 0, end: 0 }
+        let b = at(src, pos)
+        if b == '{' {
+            cells.end = object(
+                src, pos + 1, row.to_i64(), numeric, dict, mut ints, mut floats, mut codes, mut strs,
+                mut text, mut table, mut cur,
+            )?
+        } else if b == '[' {
+            let is_numeric = has(numeric, text[key_at..key_at + key_len])
+            let encode = has(dict, text[key_at..key_at + key_len])
+            cells = array(
+                src, pos + 1, is_numeric, encode, mut ints, mut floats, mut codes, mut strs, mut text,
+                mut cur,
+            )?
+        } else {
+            cells = scalar(src, pos, mut text, mut cur)?
+        }
+        put_row(mut table, row, key_at.to_i64(), key_len.to_i64(), cells, parent)
+        pos = skip_ws(src, cells.end)
+        let after = at(src, pos)
+        if after == '}' { return pos + 1 }
+        if after != ',' { fail Bad { at: pos } }
+        pos = pos + 1
+    }
+    fail Bad { at: pos }
+}
+
+@overflow(wrap)
+fn document(
+    src: [u8], numeric: [u8], dict: [u8], mut ints: [i64], mut floats: [f64], mut codes: [i32],
+    mut strs: [i64], mut text: [u8], mut table: [i64],
+) -> i64 fails { Bad } {
+    let pos = skip_ws(src, 0u64)
+    if at(src, pos) != '{' { fail Bad { at: pos } }
+    let cur = Cur { ni: 0, nf: 0, nc: 0, ns: 0, nt: 0, rows: 1 }
+    put_row(mut table, 0u64, -1i64, -1i64, Cells { kind: 0, a: 0, b: 0, c: 0, d: 0, end: 0 }, -1i64)
+    let end = object(
+        src, pos + 1, 0i64, numeric, dict, mut ints, mut floats, mut codes, mut strs, mut text,
+        mut table, mut cur,
+    )?
+    if skip_ws(src, end) != src.len() { fail Bad { at: end } }
+    cur.rows.to_i64()
+}
+
+@export("lap_blood")
+pub fn lap(
+    src: [u8], numeric: [u8], dict: [u8], mut ints: [i64], mut floats: [f64], mut codes: [i32],
+    mut strs: [i64], mut text: [u8], mut table: [i64],
+) -> i64 {
+    try {
+        document(
+            src, numeric, dict, mut ints, mut floats, mut codes, mut strs, mut text, mut table,
+        )?
+    } catch { Bad { .. } => -1i64 }
+}

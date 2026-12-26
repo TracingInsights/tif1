@@ -1,0 +1,1 @@
+Package { name: "planes", ffi: Ffi { symbols: ["planes_*"] } }

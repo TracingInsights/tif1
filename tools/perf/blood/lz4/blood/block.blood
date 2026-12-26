@@ -1,0 +1,243 @@
+/// The block decoder of the arm `blood`: the fast loop of `pkg/lz4` (`stock.blood`) with long
+/// literals and long matches copied inside the loop, no shuffle tables, and liblz4's rules at the
+/// end of a block.
+///
+/// `decode_fast` takes only sequences that stay far from both ends, where no rule applies;
+/// `decode_one` takes the rest one by one and refuses exactly what `LZ4_decompress_safe` of
+/// liblz4 1.10 refuses.
+namespace lz4b
+
+@derive(Copy)
+priv enum One { More, Last, Bad }
+
+/// `checked_len`: the length is cut off.
+priv const NO_LEN: u64 = std.u64.MAX
+
+/// For a period of `n` bytes: the factor that repeats it over 8 bytes, and the bytes of its whole
+/// repetitions.
+priv const REPEAT: [u64; 8] = [
+    1u64, 0x0101_0101_0101_0101u64, 0x0001_0001_0001_0001u64, 0x0001_0000_0100_0001u64,
+    0x0000_0001_0000_0001u64, 0x0000_0100_0000_0001u64, 0x0001_0000_0000_0001u64,
+    0x0100_0000_0000_0001u64,
+]
+priv const WHOLE: [u64; 8] = [8u64, 8u64, 8u64, 6u64, 8u64, 5u64, 6u64, 7u64]
+
+/// Decodes sequences while 96 bytes are left in `src` and in `dst`. `false`: an offset before
+/// the start of the history. Stops with `cursor` before a sequence that comes near an end.
+///
+/// The conditions of the copy loops repeat what is known before them: the compiler then proves
+/// every access and leaves no bounds check in the loop (`blood profile --static`).
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast(src: [u8], mut dst: [u8], mut cursor: DecodeCursor) -> bool {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if src_len < DECODE_SLACK || src_len > MAX_SAFE_LEN
+        || dst_len < DECODE_SLACK || dst_len > MAX_SAFE_LEN
+    {
+        return true
+    }
+    let in_limit = src_len - DECODE_SLACK
+    let out_limit = dst_len - DECODE_SLACK
+    let out_copy_limit = dst_len - 32
+    let in_pos = cursor.in_pos
+    let out_pos = cursor.out_pos
+
+    while in_pos <= in_limit && out_pos <= out_limit {
+        let token = src[in_pos].to_u64()
+        let literal_nibble = token >> 4
+        let match_nibble = token & RUN_MASK
+        let in_next = in_pos + 1
+        let literal_len = literal_nibble
+        let out_from = out_pos
+        if literal_nibble < RUN_MASK {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, in_next), mut dst, out_pos)
+        } else {
+            let byte = src[in_next].to_u64()
+            in_next += 1
+            literal_len = RUN_MASK + byte
+            while byte == 255 && in_next <= in_limit {
+                byte = src[in_next].to_u64()
+                in_next += 1
+                literal_len += byte
+            }
+            if byte == 255 || in_next > in_limit || literal_len > in_limit - in_next
+                || literal_len > out_limit - out_pos
+            {
+                break
+            }
+            // Whole steps of 32 bytes; the last one may go past the run, inside the slack.
+            let stop = out_pos + literal_len
+            let from = in_next
+            while out_from < stop && out_from <= out_limit && from <= in_limit {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, from), mut dst, out_from)
+                out_from += 32
+                from += 32
+            }
+        }
+        let offset_pos = in_next + literal_len
+        let match_out = out_pos + literal_len
+        if offset_pos > src_len - 4 || match_out > dst_len - 64 { break }
+        let offset = (std.bytes.load_u32_le(src, offset_pos) & 0xffff).to_u64()
+        if offset > match_out {
+            cursor = DecodeCursor { in_pos, out_pos }
+            return false
+        }
+        let match_in = offset_pos + 2
+        let from = match_out - offset
+
+        if match_nibble < RUN_MASK && offset >= 8 {
+            std.bytes.store_u64_le_slice(mut dst, match_out, std.bytes.load_u64_le(dst, from))
+            std.bytes.store_u64_le_slice(
+                mut dst, match_out + 8, std.bytes.load_u64_le(dst, from + 8),
+            )
+            std.bytes.store_u64_le_slice(
+                mut dst, match_out + 16, std.bytes.load_u64_le(dst, from + 16),
+            )
+            in_pos = match_in
+            out_pos = match_out + match_nibble + MINMATCH
+            continue
+        }
+
+        let match_len = match_nibble + MINMATCH
+        if match_nibble == RUN_MASK {
+            let byte: u64 = 255
+            while byte == 255 && match_in <= in_limit {
+                byte = src[match_in].to_u64()
+                match_in += 1
+                match_len += byte
+            }
+            if byte == 255 || match_len > out_copy_limit - match_out { break }
+            // A short period over a long run: every step would wait for the store before it.
+            // `decode_one` doubles the period first.
+            if offset < 32 && match_len > 64 { break }
+        }
+        let stop = match_out + match_len
+        let at = match_out
+        if offset >= 32 {
+            while at < stop && at <= out_copy_limit {
+                let back = at - offset
+                if back > at { break }
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, back), mut dst, at)
+                at += 32
+            }
+        } else {
+            let step = offset
+            if offset < 8 {
+                // The period as often as it fits in 8 bytes: masked, then repeated by a
+                // multiplication. The offset 0 gives zeros, as liblz4 does.
+                let mask = (1u64 << (offset * 8)) - 1
+                let pattern = (std.bytes.load_u64_le(dst, from) & mask) * REPEAT[offset]
+                let whole = WHOLE[offset]
+                while at < stop && at <= out_copy_limit {
+                    std.bytes.store_u64_le_slice(mut dst, at, pattern)
+                    at += whole
+                }
+            } else if offset < 16 {
+                // The period twice: from here on the source is 16 bytes or more behind.
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, from), mut dst, match_out)
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, from), mut dst, match_out + offset)
+                step = offset + offset
+                at = match_out + step
+            }
+            while at < stop && at <= out_copy_limit {
+                let back = at - step
+                if back > at { break }
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, back), mut dst, at)
+                at += 16
+            }
+        }
+        in_pos = match_in
+        out_pos = stop
+    }
+    cursor = DecodeCursor { in_pos, out_pos }
+    true
+}
+
+/// liblz4's `read_variable_length`: refused (`NO_LEN`) once fewer than `keep` bytes are left.
+@overflow(wrap)
+priv fn checked_len(src: [u8], from: u64, keep: u64, check_first: bool) -> (u64, u64) {
+    let len = src.len()
+    let at = from
+    if check_first && at + keep >= len { return (NO_LEN, at) }
+    let total: u64 = 0
+    while at < len {
+        let byte = src[at].to_u64()
+        at += 1
+        total += byte
+        if at + keep > len { return (NO_LEN, at) }
+        if byte != 255 { return (total, at) }
+    }
+    (NO_LEN, at)
+}
+
+/// One sequence, with every rule of liblz4's safe loop. A match from before `low` does not take
+/// liblz4's shortcut.
+@inline(never)
+@overflow(wrap)
+priv fn decode_one(src: [u8], mut dst: [u8], mut cursor: DecodeCursor, low: u64) -> One {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    let at = cursor.in_pos
+    let out = cursor.out_pos
+    if at >= src_len { return .Bad }
+    let token = src[at].to_u64()
+    at += 1
+    let literal_len = token >> 4
+    // liblz4's shortcut: here a short sequence is not held to the rules for the end.
+    let far = literal_len != RUN_MASK && at + 17 <= src_len && out + 32 <= dst_len
+    if literal_len == RUN_MASK {
+        let (more, next) = checked_len(src, at, 15, true)
+        if more == NO_LEN { return .Bad }
+        literal_len += more
+        at = next
+    }
+    if !far && (out + literal_len + 12 > dst_len || at + literal_len + 8 > src_len) {
+        if at + literal_len != src_len || out + literal_len > dst_len { return .Bad }
+        if !copy_bytes_exact(mut dst, out, src, at, literal_len) { return .Bad }
+        cursor = DecodeCursor { in_pos: src_len, out_pos: out + literal_len }
+        return .Last
+    }
+    if !copy_bytes_exact(mut dst, out, src, at, literal_len) { return .Bad }
+    at += literal_len
+    out += literal_len
+    let offset = std.bytes.load_u16_le(src, at).to_u64()
+    at += 2
+    if offset > out { return .Bad }
+    let match_len = token & RUN_MASK
+    let free = far && match_len != RUN_MASK && offset >= 8 && out - offset >= low
+    if match_len == RUN_MASK {
+        let (more, next) = checked_len(src, at, 4, false)
+        if more == NO_LEN { return .Bad }
+        match_len += more
+        at = next
+    }
+    match_len += MINMATCH
+    if !free && out + match_len + 5 > dst_len { return .Bad }
+    if offset == 0 {
+        for i in out..out + match_len { dst[i] = 0u8 }
+    } else if !copy_match_overlap(mut dst, out, offset, match_len) {
+        return .Bad
+    }
+    cursor = DecodeCursor { in_pos: at, out_pos: out + match_len }
+    .More
+}
+
+/// Decodes `src` into `dst[base..]` with `dst[..base]` as history; the bytes written or `REFUSED`.
+/// `low` is 0, or `base` where the Rust code hands the history over as an external dictionary.
+@overflow(wrap)
+priv fn decode_block(src: [u8], mut dst: [u8], base: u64, low: u64) -> u64 {
+    if dst.len() == base {
+        return if src.len() == 1 && src[0] == 0u8 { 0u64 } else { REFUSED }
+    }
+    let cursor = DecodeCursor { in_pos: 0, out_pos: base }
+    while true {
+        if !decode_fast(src, mut dst, mut cursor) { return REFUSED }
+        match decode_one(src, mut dst, mut cursor, low) {
+            .More => {},
+            .Last => return cursor.out_pos - base,
+            .Bad => return REFUSED,
+        }
+    }
+    REFUSED
+}

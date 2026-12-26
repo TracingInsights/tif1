@@ -1,0 +1,28 @@
+# Rust arms of the lz4 comparison: one cdylib per feature (build.sh). Never published.
+[package]
+name = "lz4r"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+liblz4 = ["dep:lz4-sys"]
+flex_safe = ["dep:flex_safe"]
+flex_unsafe = ["dep:flex_unsafe"]
+port = []
+
+[dependencies]
+lz4-sys = { version = "=1.11.1", optional = true }
+flex_safe = { package = "lz4_flex", version = "=1.0.0", default-features = false, features = ["std"], optional = true }
+flex_unsafe = { package = "lz4_flex", version = "=0.14.2", default-features = false, features = ["std", "checked-decode"], optional = true }
+
+# As native/Cargo.toml.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[workspace]

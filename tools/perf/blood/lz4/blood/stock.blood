@@ -1,0 +1,430 @@
+/// The block decoder of Blood's own `pkg/lz4`, as it is at tag v0.0.23 (MIT licence,
+/// https://github.com/anomalyco/blood/tree/v0.0.23/pkg/lz4/block.blood): the decode half, not changed.
+/// The arm `bloodpkg` runs it. It accepts and refuses other damaged blocks than liblz4 does.
+namespace lz4b
+
+@derive(Eq, Show, Copy)
+pub enum Error { Truncated, Corrupt, OutputTooLarge }
+
+priv const MINMATCH: u64 = 4
+priv const MAX_SAFE_LEN: u64 = 1 << 60
+priv const MAX_RUN_LEN: u64 = 0x7fff_ffff
+priv const RUN_MASK: u64 = 15
+priv const FAST_LITERAL_MAX: u64 = 64
+priv const DECODE_SLACK: u64 = 96
+priv const OVERLAP: OverlapTables = OverlapTables.build()
+
+/// Compile-time `u8x16.swizzle` index tables for overlapping copies with `1 <= offset < 16`.
+/// Row `offset` (16 bytes at `offset * 16`) repeats the first `offset` bytes: `initial` produces
+/// bytes `0..16` (`lane % offset`), and `step` advances an expanded vector by 16 bytes
+/// (`(lane + 16) % offset`). Row 0 is unused and stays zeroed.
+priv struct OverlapTables {
+    priv initial: [u8; 256]
+    priv step: [u8; 256]
+}
+
+priv fn OverlapTables.build() -> OverlapTables {
+    let initial = [0u8; 256]
+    let step = [0u8; 256]
+    for offset in 1..16 {
+        let row = offset << 4
+        for lane in 0..16 {
+            initial[row + lane] = (lane % offset).to_u8()
+            step[row + lane] = ((lane + 16) % offset).to_u8()
+        }
+    }
+    OverlapTables { initial, step }
+}
+
+/// Cursor state exchanged between the fast decode leaf, exact tail, and `SpareWriter` loop.
+@derive(Copy)
+priv struct DecodeCursor {
+    priv in_pos: u64
+    priv out_pos: u64
+}
+
+@derive(Copy)
+priv enum DecodeStep { Paused, Corrupt }
+
+@derive(Copy)
+priv enum Sequence {
+    Tail { literal_pos: u64, literal_len: u64 },
+    Match {
+        literal_pos: u64,
+        literal_len: u64,
+        offset: u64,
+        match_len: u64,
+        next_in_pos: u64,
+    },
+}
+
+/// Exact, call-free non-overlapping byte copy using a proved `u8x32` loop and overlapping tails.
+/// Returns `true` immediately when `len == 0`; otherwise returns `false` if either slice range is
+/// out of bounds.
+@inline(never)
+@overflow(wrap)
+priv fn copy_bytes_exact(
+    mut dst: [u8], out_start: u64, src: [u8], in_start: u64, len: u64,
+) -> bool {
+    if len == 0 { return true }
+    let dst_len = dst.len()
+    let src_len = src.len()
+    if out_start > dst_len || len > dst_len - out_start
+        || in_start > src_len || len > src_len - in_start
+    {
+        return false
+    }
+    if len >= 32 {
+        let limit32 = len - 32
+        let i = 0
+        while i <= limit32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(src, in_start + i), mut dst, out_start + i)
+            i += 32
+        }
+        std.simd.u8x32.store(
+            std.simd.u8x32.load(src, in_start + limit32), mut dst, out_start + limit32,
+        )
+    } else if len >= 16 {
+        let tail = len - 16
+        std.simd.u8x16.store(std.simd.u8x16.load(src, in_start), mut dst, out_start)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, in_start + tail), mut dst, out_start + tail)
+    } else if len >= 8 {
+        let tail = len - 8
+        std.bytes.store_u64_le_slice(mut dst, out_start, std.bytes.load_u64_le(src, in_start))
+        std.bytes.store_u64_le_slice(
+            mut dst, out_start + tail, std.bytes.load_u64_le(src, in_start + tail),
+        )
+    } else if len >= 4 {
+        let tail = len - 4
+        std.bytes.store_u32_le_slice(mut dst, out_start, std.bytes.load_u32_le(src, in_start))
+        std.bytes.store_u32_le_slice(
+            mut dst, out_start + tail, std.bytes.load_u32_le(src, in_start + tail),
+        )
+    } else {
+        dst[out_start] = src[in_start]
+        if len >= 2 {
+            dst[out_start + 1] = src[in_start + 1]
+            if len == 3 { dst[out_start + 2] = src[in_start + 2] }
+        }
+    }
+    true
+}
+
+/// Reads an LZ4 `0xff`-run extended length, returning `(total_len, next_in_pos)`.
+@inline(always)
+@overflow(wrap)
+priv fn read_len_ext(src: [u8], in_start: u64, base: u64) -> (u64, u64) fails { Error } {
+    let src_len = src.len()
+    let in_pos = in_start
+    let total = base
+    while in_pos < src_len {
+        let byte = src[in_pos].to_u64()
+        in_pos += 1
+        total += byte
+        if total > MAX_RUN_LEN { fail Error.Corrupt }
+        if byte < 255 { return (total, in_pos) }
+    }
+    fail Error.Truncated
+}
+
+/// Parses and validates one LZ4 sequence at `src[in_start..]` against `out_pos` and `max_out`.
+@inline(always)
+@overflow(wrap)
+priv fn parse_sequence(
+    src: [u8], in_start: u64, out_pos: u64, max_out: u64,
+) -> Sequence fails { Error } {
+    let src_len = src.len()
+    if in_start >= src_len { fail Error.Truncated }
+    if out_pos > max_out { fail Error.OutputTooLarge }
+    let token = src[in_start].to_u64()
+    let literal_nibble = token >> 4
+    let (literal_len, literal_pos) = if literal_nibble == RUN_MASK {
+        read_len_ext(src, in_start + 1, RUN_MASK)?
+    } else {
+        (literal_nibble, in_start + 1)
+    }
+    if literal_pos > src_len || literal_len > src_len - literal_pos { fail Error.Truncated }
+    let out_remaining = max_out - out_pos
+    if literal_len > out_remaining { fail Error.OutputTooLarge }
+    let offset_pos = literal_pos + literal_len
+    if offset_pos == src_len {
+        return .Tail { literal_pos, literal_len }
+    }
+    if src_len - offset_pos < 2 { fail Error.Truncated }
+    let offset = std.bytes.load_u16_le(src, offset_pos).to_u64()
+    if offset == 0 || offset > out_pos + literal_len { fail Error.Corrupt }
+    let match_nibble = token & RUN_MASK
+    let (match_len, next_in_pos) = if match_nibble == RUN_MASK {
+        read_len_ext(src, offset_pos + 2, RUN_MASK + MINMATCH)?
+    } else {
+        (match_nibble + MINMATCH, offset_pos + 2)
+    }
+    if match_len > out_remaining - literal_len { fail Error.OutputTooLarge }
+    .Match { literal_pos, literal_len, offset, match_len, next_in_pos }
+}
+
+/// Exact overlapping match copy: splats `u8x32` for `offset == 1`, and otherwise doubles the
+/// copied period until `stride >= 32` so the bulk loop copies non-overlapping `u8x32` chunks.
+/// Returns `true` immediately when `match_len == 0`; otherwise returns `false` if `offset` or the
+/// output range is out of bounds.
+@inline(never)
+@overflow(wrap)
+priv fn copy_match_overlap(mut dst: [u8], out_start: u64, offset: u64, match_len: u64) -> bool {
+    if match_len == 0 { return true }
+    let dst_len = dst.len()
+    if offset == 0 || offset > out_start
+        || out_start > dst_len || match_len > dst_len - out_start
+    {
+        return false
+    }
+    let out_pos = out_start
+    let end = out_start + match_len
+    if offset == 1 && match_len >= 32 {
+        let fill = std.simd.u8x32.splat(dst[out_pos - 1])
+        let limit32 = end - 32
+        while out_pos <= limit32 {
+            std.simd.u8x32.store(fill, mut dst, out_pos)
+            out_pos += 32
+        }
+        std.simd.u8x32.store(fill, mut dst, limit32)
+        return true
+    }
+    let stride = offset
+    while stride < 32 && out_pos < end {
+        let chunk = std.num.min(end - out_pos, stride)
+        let stop = out_pos + chunk
+        if stride >= 16 && chunk >= 16 && out_pos >= stride {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, out_pos - stride), mut dst, out_pos)
+            out_pos += 16
+        } else if stride >= 8 && chunk >= 8 && out_pos >= stride {
+            std.bytes.store_u64_le_slice(
+                mut dst, out_pos, std.bytes.load_u64_le(dst, out_pos - stride),
+            )
+            out_pos += 8
+        }
+        while out_pos < stop && out_pos >= offset {
+            dst[out_pos] = dst[out_pos - offset]
+            out_pos += 1
+        }
+        stride <<= 1
+    }
+    if end >= 32 && out_pos <= end - 32 && out_pos >= stride {
+        let limit32 = end - 32
+        while out_pos <= limit32 && out_pos >= stride {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, out_pos - stride), mut dst, out_pos)
+            out_pos += 32
+        }
+    }
+    if end >= 16 && out_pos <= end - 16 && out_pos >= stride {
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, out_pos - stride), mut dst, out_pos)
+        out_pos += 16
+    }
+    if end >= 8 && out_pos <= end - 8 && out_pos >= stride {
+        std.bytes.store_u64_le_slice(
+            mut dst, out_pos, std.bytes.load_u64_le(dst, out_pos - stride),
+        )
+        out_pos += 8
+    }
+    while out_pos < end && out_pos >= offset {
+        dst[out_pos] = dst[out_pos - offset]
+        out_pos += 1
+    }
+    true
+}
+
+/// Unified, call-free, `fails`-free SIMD decode leaf covering both prefix and steady-state
+/// offsets while at least `DECODE_SLACK` (96) bytes remain in `src` and `dst`.
+///
+/// Handles literals `0..=64` and matches `4..=273`; longer literals, matches over 273 bytes, and
+/// extended matches exceeding `dst.len() - 32 - match_out` pause cleanly for
+/// `decompress_one_exact`. Every wildcopy write stays strictly inside
+/// `dst[cursor.out_pos..dst.len()]`.
+@inline(never)
+@overflow(wrap)
+priv fn decompress_fast(src: [u8], mut dst: [u8], mut cursor: DecodeCursor) -> DecodeStep {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if src_len < DECODE_SLACK || src_len > MAX_SAFE_LEN
+        || dst_len < DECODE_SLACK || dst_len > MAX_SAFE_LEN
+    {
+        return .Paused
+    }
+    let in_limit = src_len - DECODE_SLACK
+    let out_limit = dst_len - DECODE_SLACK
+    let out_copy_limit = dst_len - 32
+    let overlap_initial: [u8] = OVERLAP.initial
+    let overlap_step: [u8] = OVERLAP.step
+    let in_pos = cursor.in_pos
+    let out_pos = cursor.out_pos
+
+    while in_pos <= in_limit && out_pos <= out_limit {
+        let token = src[in_pos].to_u64()
+        let literal_nibble = token >> 4
+        let match_nibble = token & RUN_MASK
+        let in_next = in_pos + 1
+        let literal_len = literal_nibble
+        if literal_nibble < RUN_MASK {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, in_next), mut dst, out_pos)
+        } else {
+            let extra = src[in_next].to_u64()
+            if extra > FAST_LITERAL_MAX - RUN_MASK { break }
+            in_next += 1
+            literal_len = RUN_MASK + extra
+            std.simd.u8x32.store(std.simd.u8x32.load(src, in_next), mut dst, out_pos)
+            if literal_len > 32 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, in_next + 32), mut dst, out_pos + 32)
+            }
+        }
+        let offset_pos = in_next + literal_len
+        let match_out = out_pos + literal_len
+        // Masked `load_u32_le` uses the proved intrinsic; `DECODE_SLACK` covers all 4 bytes.
+        let offset = (std.bytes.load_u32_le(src, offset_pos) & 0xffff).to_u64()
+        if offset > match_out {
+            cursor = DecodeCursor { in_pos, out_pos }
+            return .Corrupt
+        }
+        let match_in = offset_pos + 2
+        let from = match_out - offset
+
+        if match_nibble < RUN_MASK && offset >= 8 {
+            // Three sequential `u64` copies cover `match_len <= 18` in 24 bytes: for `offset >= 8`
+            // each load reads only bytes already present or written by the preceding store.
+            std.bytes.store_u64_le_slice(mut dst, match_out, std.bytes.load_u64_le(dst, from))
+            std.bytes.store_u64_le_slice(
+                mut dst, match_out + 8, std.bytes.load_u64_le(dst, from + 8),
+            )
+            std.bytes.store_u64_le_slice(
+                mut dst, match_out + 16, std.bytes.load_u64_le(dst, from + 16),
+            )
+            in_pos = match_in
+            out_pos = match_out + match_nibble + MINMATCH
+            continue
+        }
+
+        let match_len = match_nibble + MINMATCH
+        if match_nibble == RUN_MASK {
+            let extra = src[match_in].to_u64()
+            if extra == 255 { break }
+            match_in += 1
+            match_len = RUN_MASK + MINMATCH + extra
+            if match_len > out_copy_limit - match_out { break }
+            if offset >= 32 {
+                let copied = 0
+                while copied < match_len {
+                    std.simd.u8x32.store(
+                        std.simd.u8x32.load(dst, from + copied), mut dst, match_out + copied,
+                    )
+                    copied += 32
+                }
+                in_pos = match_in
+                out_pos = match_out + match_len
+                continue
+            }
+            if offset >= 16 {
+                let copied = 0
+                while copied < match_len {
+                    std.simd.u8x16.store(
+                        std.simd.u8x16.load(dst, from + copied), mut dst, match_out + copied,
+                    )
+                    copied += 16
+                }
+                in_pos = match_in
+                out_pos = match_out + match_len
+                continue
+            }
+        }
+
+        // Deferred zero-offset check keeps the common `offset >= 8` path branch-free for zero.
+        if offset == 0 {
+            cursor = DecodeCursor { in_pos, out_pos }
+            return .Corrupt
+        }
+        let row = (offset & 15) << 4
+        let expanded = std.simd.u8x16.swizzle(
+            std.simd.u8x16.load(dst, from),
+            std.simd.u8x16.load(overlap_initial, row),
+        )
+        std.simd.u8x16.store(expanded, mut dst, match_out)
+        if match_len > 16 {
+            // `match_out <= dst_len - 32` is guaranteed by `DECODE_SLACK`, so the second 16-byte
+            // store covers `match_len` 17..=32 and lets short 17..=18 matches finish at exact slack
+            // without pausing (extended 19..=32 matches are already gated by `out_copy_limit`).
+            let step = std.simd.u8x16.load(overlap_step, row)
+            expanded = std.simd.u8x16.swizzle(expanded, step)
+            std.simd.u8x16.store(expanded, mut dst, match_out + 16)
+            if match_len > 32 {
+                // Restated after match_nibble join for profile --prove; out_copy_limit implies it.
+                if match_len > dst_len - 16 - match_out { break }
+                let copied = 32
+                while copied < match_len {
+                    expanded = std.simd.u8x16.swizzle(expanded, step)
+                    std.simd.u8x16.store(expanded, mut dst, match_out + copied)
+                    copied += 16
+                }
+            }
+        }
+        in_pos = match_in
+        out_pos = match_out + match_len
+    }
+
+    cursor = DecodeCursor { in_pos, out_pos }
+    .Paused
+}
+
+/// Strict single-sequence fallback for `decompress_block_slice_at` (tail and multi-byte extended
+/// lengths). Returns `true` when the block ends cleanly after its trailing literals.
+@inline(never)
+@overflow(wrap)
+priv fn decompress_one_exact(
+    src: [u8], mut dst: [u8], mut cursor: DecodeCursor,
+) -> bool fails { Error } {
+    match parse_sequence(src, cursor.in_pos, cursor.out_pos, dst.len())? {
+        .Tail { literal_pos, literal_len } => {
+            if !copy_bytes_exact(mut dst, cursor.out_pos, src, literal_pos, literal_len) {
+                fail Error.OutputTooLarge
+            }
+            cursor = DecodeCursor { in_pos: src.len(), out_pos: cursor.out_pos + literal_len }
+            true
+        }
+        .Match { literal_pos, literal_len, offset, match_len, next_in_pos } => {
+            if !copy_bytes_exact(mut dst, cursor.out_pos, src, literal_pos, literal_len) {
+                fail Error.OutputTooLarge
+            }
+            let match_out = cursor.out_pos + literal_len
+            if !copy_match_overlap(mut dst, match_out, offset, match_len) {
+                fail Error.Corrupt
+            }
+            cursor = DecodeCursor { in_pos: next_in_pos, out_pos: match_out + match_len }
+            false
+        }
+    }
+}
+
+/// Decompresses a raw LZ4 block `src` into `dst[base..]`, allowing back-references to reach
+/// initialized history in `dst[0..base]` (pass `base = 0` for independent blocks).
+/// Accepts both the canonical 1-byte `[0x00]` empty block and an empty `b""` slice (returning `0`).
+/// Returns total new bytes written past `base`.
+/// Note: when `dst` is larger than the decoded payload, the fast wildcopy loop may write scratch
+/// bytes past `base + returned_len` (always strictly inside `dst[base..dst.len()]`).
+@overflow(wrap)
+pub fn decompress_block_slice_at(src: [u8], mut dst: [u8], base: u64) -> u64 fails { Error } {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if base > dst_len { fail Error.OutputTooLarge }
+    if src_len == 0 { return 0 }
+    let cursor = DecodeCursor { in_pos: 0, out_pos: base }
+
+    while cursor.in_pos < src_len {
+        if src_len >= DECODE_SLACK && dst_len >= DECODE_SLACK
+            && cursor.in_pos <= src_len - DECODE_SLACK
+            && cursor.out_pos <= dst_len - DECODE_SLACK
+        {
+            if decompress_fast(src, mut dst, mut cursor) is .Corrupt { fail Error.Corrupt }
+            if cursor.in_pos >= src_len { break }
+        }
+        if decompress_one_exact(src, mut dst, mut cursor)? {
+            return cursor.out_pos - base
+        }
+    }
+    fail Error.Truncated
+}

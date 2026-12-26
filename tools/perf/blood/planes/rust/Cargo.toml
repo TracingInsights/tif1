@@ -1,0 +1,23 @@
+[package]
+name = "planes_rust"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "planes_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+fast-float2 = "0.2"
+ruzstd = "0.9.1"
+# faster decoders than ruzstd: a tuned fork of it, and libzstd translated to Rust (one assembly file, Huffman)
+structured-zstd = "0.5.0"
+libzstd-rs-sys = "=0.0.1-prerelease.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[workspace]

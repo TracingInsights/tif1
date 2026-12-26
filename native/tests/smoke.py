@@ -38,6 +38,12 @@ _LZ4_BLOCKS = bytes.fromhex("0d0000004861626364040050585858585809000000081500505
 LZ4_FRAME_SIZED = bytes.fromhex("04224d1848402600000000000000" + "3f") + _LZ4_BLOCKS
 LZ4_FRAME_UNSIZED = bytes.fromhex("04224d184040" + "c0") + _LZ4_BLOCKS
 
+# A block and a much shorter one without the content size: decoding the first in place
+# writes past the end of the second (0.4.0 left one changed byte there).
+LZ4_FRAME_SHORT_LAST = bytes.fromhex(
+    "04224d184040c019000000fe00a8eee28c22753c3373b5f1dd8cbbb4070053c4596a7f80010000000000000000"
+)
+
 FIXTURE = Path(__file__).with_name("tel_v3")
 TEL_KERNELS = ("accx", "ahead", "apply", "decode_file", "integ", "interp", "lateral", "spline")
 
@@ -111,6 +117,14 @@ def main() -> None:
         pass
     else:  # pragma: no cover - contract violation
         raise AssertionError("mixed numeric/string channel must raise ValueError")
+    # Objects nested without end are refused (0.4.0 ran out of stack and ended the process).
+    for depth in (100, 1_000_000):
+        try:
+            tif1_native.decode_telemetry(b'{"a":' * depth + b"1" + b"}" * depth)
+        except ValueError:
+            pass
+        else:  # pragma: no cover - contract violation
+            raise AssertionError("deeply nested objects must raise ValueError")
 
     results: list[object] = []
     threads = [
@@ -130,6 +144,9 @@ def main() -> None:
         dst = bytearray(b"\xaa" * (len(LZ4_CONTENT) + 16))
         assert tif1_native.lz4_frame_decompress_into(frame, dst) == len(LZ4_CONTENT)
         assert bytes(dst) == LZ4_CONTENT + b"\xaa" * 16
+    dst = bytearray(b"\xaa" * 4096)
+    size = tif1_native.lz4_frame_decompress_into(LZ4_FRAME_SHORT_LAST, dst)
+    assert bytes(dst[size:]) == b"\xaa" * (4096 - size)
     try:
         tif1_native.lz4_frame_decompress_into(LZ4_FRAME_SIZED, bytearray(len(LZ4_CONTENT) - 1))
     except ValueError:
