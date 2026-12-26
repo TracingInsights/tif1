@@ -231,26 +231,36 @@ export TIF1_TELEMETRY_PREFETCH_MAX_CONCURRENT_REQUESTS=64
 
 ### TIF1_TELEMETRY_COLUMNAR
 
-When `true`, a cold load that needs two or more laps of one driver asks first for that driver's columnar telemetry files. One file (`{driver}/tel.v2.{first}.bin`) holds ten laps. The files hold the same values as the lap JSON files, bit for bit, in about 85% fewer bytes. A race is 10.8 MB instead of 71 MB. A race driver's laps take 6 requests instead of 57. A missing file falls back to the lap JSON, and tif1 remembers the miss for the session. The reader needs the decoder kernels of `tif1-native` 0.3.0 or later. Without them, tif1 reads the lap JSON. The reader is off until the data repositories publish the files.
+Read telemetry from the columnar files when a cold load needs two or more laps of one driver. One file (`{driver}/tel.v3.{first}.bin`) holds ten laps. The files hold the same values as the lap JSON files, bit for bit, in about 90% fewer bytes.
+
+- `auto`: use the files of the sessions that have them.
+- `true`: always ask for the files first. A missing file falls back to the lap JSON.
+- `false`: read the lap JSON only.
+
+The reader needs `tif1-native` 0.4.0 or later. Without it, tif1 reads the lap JSON.
 
 ```bash
-export TIF1_TELEMETRY_COLUMNAR=true
+export TIF1_TELEMETRY_COLUMNAR=false
 ```
 
 <Info>
-  Type: `bool`. Default: `false`
+  Type: `bool` or `auto`. Default: `auto`
 </Info>
 
 ### TIF1_SESSION_BUNDLE
 
-When `true`, a cold session asks for its bundle file (`session.v1.bin`) instead of one request per small file. The bundle holds `drivers.json`, the session lap times, `session_info.json`, weather, race control and the Ergast classification, byte for byte, in one zstd file. A session without a bundle costs one request, and tif1 remembers the 404. The bundles are off until the data repositories publish them.
+Read the small files of a cold session from its bundle file (`session.v1.bin`) instead of one request per file. The bundle holds `drivers.json`, the session lap times, `session_info.json`, weather, race control and the Ergast classification, byte for byte, in one zstd file.
+
+- `auto`: use the bundle of the sessions that have one.
+- `true`: always ask for the bundle first. A session without one costs one failed request, which tif1 remembers.
+- `false`: read the single files only.
 
 ```bash
-export TIF1_SESSION_BUNDLE=true
+export TIF1_SESSION_BUNDLE=false
 ```
 
 <Info>
-  Type: `bool`. Default: `false`
+  Type: `bool` or `auto`. Default: `auto`
 </Info>
 
 ### TIF1_LOAD_TELEMETRY_LAZY
