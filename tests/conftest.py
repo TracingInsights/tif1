@@ -334,11 +334,14 @@ def ergast_offline(monkeypatch, ergast_transport):
     (the fallback answers only the fixture URLs) and keeps the SQLite tier
     off so the process memo is the only cache.
     """
+    from tif1 import session_bundle
     from tif1.config import get_config
     from tif1.ergast import jolpica as jolpica_module
     from tif1.ergast import payloads as ergast_payloads
     from tif1.ergast import stats as ergast_stats
 
+    # A bundle an earlier test decoded would answer for the Stats files it carried.
+    session_bundle.reset()
     ergast_payloads.reset_ergast_loader()
     ergast_stats.reset_stats_source()
     jolpica_module.reset_rate_limiter()
