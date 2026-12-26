@@ -834,6 +834,7 @@ def test_written_payloads_are_the_decoded_laps(monkeypatch):
 
     monkeypatch.setattr(async_fetch, "get_cache", _Cache)
     stub.fetch([("VER", 1), ("VER", 2)], write_cache=True, telemetry_writes=writes)
+    writes.sort(key=lambda row: row[4])  # two threads: either lap can finish first
     assert [row[:5] for row in writes] == [
         (YEAR, GP, SESSION, "VER", 1),
         (YEAR, GP, SESSION, "VER", 2),
