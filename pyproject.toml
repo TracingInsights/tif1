@@ -43,13 +43,13 @@ dependencies = [
     # stay native-only; tif1.browser fetches through Pyodide's urllib3 instead.
     "pandas>=3.1.2,<4; sys_platform != 'emscripten'",
     "pandas>=3,<4; sys_platform == 'emscripten'",
-    "niquests>=3.21.3,<4; sys_platform != 'emscripten'",
-    "urllib3>=2.2,<3; sys_platform == 'emscripten'",
+    "niquests>=3.21.6,<4; sys_platform != 'emscripten'",
+    "urllib3>=2.8.1,<3; sys_platform == 'emscripten'",
     "pydantic>=2.14.4,<3; sys_platform != 'emscripten'",
     "pydantic>=2,<3; sys_platform == 'emscripten'",
     # typer 0.29+ builds its parameters with pydantic, so every CLI command would
     # import it; tif1's own commands never do (tests/unit/test_mycenae_m19.py).
-    "typer>=0.28.0,<0.29.0",
+    "typer>=0.30.1,<0.31.0",
     "rich>=15.0.0,<16",
     "typing-extensions>=4.16.0,<5",
     "nest-asyncio2>=1.7.4,<2; sys_platform != 'emscripten'",
@@ -64,12 +64,12 @@ dependencies = [
     # orjson 3.13.0 has unfixed memory faults; meteorjson is its patched fork
     # (core_utils/json_codec.py). Pyodide ships orjson only.
     "meteorjson>=3.13.0,<4; sys_platform != 'emscripten'",
-    "orjson>=3,<4; sys_platform == 'emscripten'",
-    "rapidfuzz>=3.14.7,<4; sys_platform != 'emscripten'",
+    "orjson>=3.13.0,<4; sys_platform == 'emscripten'",
+    "rapidfuzz>=4.0.1,<5; sys_platform != 'emscripten'",
     "polars>=2.2.0,<3; sys_platform != 'emscripten'",
     # polars <-> pandas conversion (to_pandas/from_pandas) goes through Arrow.
-    "pyarrow>=26.0.1,<27; sys_platform != 'emscripten'",
-    "pyarrow>=22,<27; sys_platform == 'emscripten'",
+    "pyarrow>=27.0.0,<28; sys_platform != 'emscripten'",
+    "pyarrow>=27.0.0,<28; sys_platform == 'emscripten'",
     # Python 3.14+ ships zstd in the standard library (PEP 784); the wheel is
     # only needed on older interpreters (see tif1.cache codec selection).
     "zstandard>=0.25.0,<0.26; python_version < '3.14'",
@@ -82,7 +82,7 @@ dependencies = [
     # x86_64 and arm64 (one abi3 wheel per platform for every GIL CPython >= 3.11;
     # no free-threaded wheels yet). Pyodide, PyPy and other platforms keep the
     # pure-Python decoder; TIF1_DISABLE_NATIVE=1 turns it off at runtime.
-    "tif1-native>=0.4.0,<0.5; platform_python_implementation == 'CPython' and (sys_platform == 'linux' or sys_platform == 'darwin' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'ARM64')",
+    "tif1-native>=0.4.1,<0.5; platform_python_implementation == 'CPython' and (sys_platform == 'linux' or sys_platform == 'darwin' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'ARM64')",
 ]
 
 [project.urls]
@@ -95,16 +95,16 @@ Changelog = "https://github.com/TracingInsights/tif1/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 dev = [
     "pytest>=9.2.0,<10",
-    "pytest-xdist>=3.8.0,<4",
+    "pytest-xdist>=3.9.0,<4",
     "pytest-cov>=7.1.0,<8",
     "pytest-asyncio>=1.5.0,<2",
     "pytest-benchmark>=5.3.1,<6",
     "pytest-mock>=3.17.0,<4",
-    "ruff>=0.16.6,<0.17.0",
-    "ty>=0.0.78,<0.1.0",
-    "prek>=0.5.2,<0.6.0",
-    "pandas-stubs>=3.0.5.260730,<4",
-    "hypothesis>=6.170.29,<7",
+    "ruff>=0.17.8,<0.18.0",
+    "ty>=1.5.0,<1.6.0",
+    "prek>=0.6.2,<0.7.0",
+    "pandas-stubs>=3.1.2.261202,<4",
+    "hypothesis>=6.179.0,<7",
 ]
 [project.scripts]
 tif1 = "tif1.cli:app"
